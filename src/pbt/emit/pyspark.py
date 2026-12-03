@@ -1,0 +1,188 @@
+"""Shared plan -> PySpark DataFrame code.
+
+Each Power Query step becomes one DataFrame variable named after the step.
+Output only for now: reading PySpark back into M is on the roadmap.
+"""
+
+from __future__ import annotations
+
+import keyword
+import re
+
+from .. import ir
+
+SPARK_TYPES = {
+    "text": "string", "number": "double", "int": "bigint", "decimal": "decimal(19,4)",
+    "date": "date", "datetime": "timestamp", "bool": "boolean",
+}
+PY_OPS = {"=": "==", "<>": "!=", "and": "&", "or": "|"}
+PRECEDENCE = {"or": 1, "and": 2, "=": 3, "<>": 3, "<": 3, ">": 3, "<=": 3, ">=": 3,
+              "+": 4, "-": 4, "*": 5, "/": 5}
+
+
+def var(name: str, taken: dict[str, str]) -> str:
+    if name in taken:
+        return taken[name]
+    base = re.sub(r"\W+", "_", name).strip("_").lower() or "step"
+    if base[0].isdigit() or keyword.iskeyword(base) or base in ("F", "spark"):
+        base = "df_" + base
+    candidate, i = base, 1
+    while candidate in taken.values():
+        i += 1
+        candidate = f"{base}_{i}"
+    taken[name] = candidate
+    return candidate
+
+
+def lit(v: ir.Lit) -> str:
+    if v.kind == "null":
+        return "F.lit(None)"
+    if v.kind == "date":
+        return f"F.to_date(F.lit({v.value!r}))"
+    if v.kind == "datetime":
+        return f"F.to_timestamp(F.lit({v.value!r}))"
+    return f"F.lit({v.value!r})"
+
+
+def col(e: ir.Expr, parent: int = 0) -> str:
+    """A Column expression."""
+    if isinstance(e, ir.Col):
+        return f"F.col({e.name!r})"
+    if isinstance(e, ir.Lit):
+        return lit(e)
+    if isinstance(e, ir.BinOp):
+        if e.op == "concat":
+            return f"F.concat({col(e.left)}, {col(e.right)})"
+        # Python's & and | bind tighter than comparisons, so wrap every compound operand.
+        def operand(x: ir.Expr, allow_plain_literal: bool) -> str:
+            if allow_plain_literal and isinstance(x, ir.Lit) and x.kind in ("number", "text", "bool"):
+                return repr(x.value)
+            text = col(x)
+            return f"({text})" if isinstance(x, (ir.BinOp, ir.Not)) and not text.startswith("F.concat") else text
+
+        plain = e.op not in ("and", "or")
+        return f"{operand(e.left, False)} {PY_OPS.get(e.op, e.op)} {operand(e.right, plain)}"
+    if isinstance(e, ir.Not):
+        return f"~({col(e.operand)})"
+    if isinstance(e, ir.IsNull):
+        return f"{col(e.operand, 9)}.{'isNotNull' if e.negated else 'isNull'}()"
+    if isinstance(e, ir.Cast):
+        return f"{col(e.operand, 9)}.cast({SPARK_TYPES[e.type]!r})"
+    if isinstance(e, ir.Case):
+        parts = []
+        node: ir.Expr = e
+        while isinstance(node, ir.Case):
+            parts.append(f".when({col(node.cond)}, {col(node.then)})")
+            node = node.else_
+        return "F" + "".join(parts) + f".otherwise({col(node)})"
+    if isinstance(e, ir.InList):
+        return f"{col(e.operand, 9)}.isin({', '.join(repr(i.value) if isinstance(i, ir.Lit) else col(i) for i in e.items)})"
+    if isinstance(e, ir.Call):
+        a = [col(x) for x in e.args]
+        n = e.name
+        if n in ("contains", "startswith", "endswith"):
+            return f"{col(e.args[0], 9)}.{n}({a[1]})"
+        if n == "left":
+            return f"F.substring({a[0]}, 1, {_int(e.args[1])})"
+        if n == "right":
+            return f"F.substring({a[0]}, -{_int(e.args[1])}, {_int(e.args[1])})"
+        if n == "substr":
+            return f"F.substring({a[0]}, {_int(e.args[1])}, {_int(e.args[2])})"
+        if n == "replace":
+            return f"F.replace({a[0]}, {a[1]}, {a[2]})"
+        if n in ("round", "bround"):
+            return f"F.{n}({a[0]}, {_int(e.args[1])})"
+        if n == "neg":
+            return f"-{col(e.args[0], 9)}"
+        if n == "date_add":
+            return f"F.date_add({a[0]}, {_int(e.args[1]) if isinstance(e.args[1], ir.Lit) else a[1]})"
+        if n == "length":
+            return f"F.length({a[0]})"
+        return f"F.{n}({', '.join(a)})"
+    raise TypeError(f"unknown expression {e!r}")
+
+
+def _int(e: ir.Expr) -> str:
+    if isinstance(e, ir.Lit) and e.kind == "number":
+        return str(e.value)
+    raise ir.Unsupported("PySpark output needs a literal number here")
+
+
+AGG = {"sum": "F.sum", "avg": "F.avg", "min": "F.min", "max": "F.max", "count": "F.count",
+       "count_distinct": "F.countDistinct"}
+
+
+def emit(q: ir.Query) -> str:
+    names: dict[str, str] = {}
+    out = [f"# pbt: query {q.name!r}. Each variable is one Power Query step.",
+           "from pyspark.sql import functions as F", ""]
+    for f in q.flags:
+        out.append(f"# pbt:flag {f}")
+    for w in q.warnings:
+        out.append(f"# pbt:warning {w}")
+    if q.flags or q.warnings:
+        out.append("")
+    for step in q.steps:
+        v = var(step.name, names)
+        src = names.get(step.input) if step.input else None
+        op = step.op
+        if isinstance(op, ir.SourceTable):
+            line = f"spark.table({'.'.join(p for p in (op.schema, op.table) if p)!r})"
+        elif isinstance(op, ir.SourceQuery):
+            line = f"spark.table({op.name!r})  # Power Query query {op.name!r}: point this at its table"
+        elif isinstance(op, ir.SourcePrelude):
+            out.append("# Source steps kept as Power Query M:")
+            out.extend("#   " + l for b in op.bindings for l in b.splitlines())
+            line = f"spark.table({step.name!r})  # TODO: load this source in Spark"
+        elif isinstance(op, ir.Filter):
+            line = f"{src}.filter({col(op.predicate)})"
+        elif isinstance(op, ir.AddColumn):
+            value = op.expr
+            if op.type and not (isinstance(value, ir.Cast) and value.type == op.type):
+                value = ir.Cast(value, op.type)
+            line = f"{src}.withColumn({op.name!r}, {col(value)})"
+        elif isinstance(op, ir.ReplaceColumns):
+            line = src + "".join(f".withColumn({c!r}, {col(e)})" for c, e in op.items)
+        elif isinstance(op, ir.SelectColumns):
+            line = f"{src}.select({', '.join(repr(c) for c in op.columns)})"
+        elif isinstance(op, ir.RemoveColumns):
+            line = f"{src}.drop({', '.join(repr(c) for c in op.columns)})"
+        elif isinstance(op, ir.RenameColumns):
+            line = src + "".join(f".withColumnRenamed({a!r}, {b!r})" for a, b in op.pairs)
+        elif isinstance(op, ir.ChangeTypes):
+            line = src + "".join(f".withColumn({c!r}, F.col({c!r}).cast({SPARK_TYPES[t]!r}))" for c, t in op.pairs)
+        elif isinstance(op, ir.Group):
+            aggs = []
+            for a in op.aggregates:
+                body = "F.count(F.lit(1))" if a.func == "count_star" else f"{AGG[a.func]}({a.column!r})"
+                aggs.append(f"{body}.alias({a.name!r})")
+            keys = ", ".join(repr(k) for k in op.keys)
+            line = f"{src}.groupBy({keys}).agg({', '.join(aggs)})"
+        elif isinstance(op, ir.Sort):
+            keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.keys)
+            line = f"{src}.orderBy({keys})"
+        elif isinstance(op, ir.Limit):
+            line = f"{src}.limit({op.count})"
+        elif isinstance(op, ir.Distinct):
+            line = f"{src}.distinct()"
+        elif isinstance(op, ir.Join):
+            right = names[op.right]
+            how = {"inner": "inner", "left": "left", "right": "right", "full": "full",
+                   "left_anti": "left_anti", "right_anti": "right_anti"}[op.kind]
+            keep = [f"F.col({c!r}).alias({n!r})" for c, n in op.columns]
+            rkeys = [f"F.col({k!r}).alias({'__r_' + k!r})" for k in op.right_keys]
+            cond = " & ".join(f"(F.col({l!r}) == F.col({'__r_' + r!r}))" for l, r in zip(op.left_keys, op.right_keys))
+            drops = ", ".join(repr("__r_" + k) for k in op.right_keys)
+            line = (f"{src}.join({right}.select({', '.join(rkeys + keep)}), {cond}, {how!r})"
+                    + (f".drop({drops})" if how not in ("left_anti",) else ""))
+        else:
+            raise TypeError(f"unknown op {op!r}")
+        out.append(f"{v} = {line}")
+    if q.output:
+        out.append("")
+        out.append(f"result = {names[q.output]}")
+    if q.tail:
+        out.append("")
+        out.append(f"# pbt:raw-m after {q.tail.after} (not translated; still Power Query M):")
+        out.extend("#   " + l for b in q.tail.bindings for l in b.splitlines())
+    return "\n".join(out) + "\n"

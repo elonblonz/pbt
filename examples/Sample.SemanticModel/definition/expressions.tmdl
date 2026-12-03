@@ -1,0 +1,16 @@
+expression Customers =
+		let
+		    Source = Sql.Database("srv", "db"),
+		    dbo_Customers = Source{[Schema="dbo",Item="Customers"]}[Data],
+		    #"Removed Other Columns" = Table.SelectColumns(dbo_Customers,{"CustomerID", "Name", "Tier"}),
+		    #"Filtered Rows" = Table.SelectRows(#"Removed Other Columns", each Text.StartsWith([Name], "Test") = false)
+		in
+		    #"Filtered Rows"
+	lineageTag: 0f1e2d
+
+	annotation PBI_ResultType = Table
+
+expression ServerName = "srv" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
+	lineageTag: 9e8d7c
+
+	annotation PBI_ResultType = Text

@@ -1,0 +1,655 @@
+"""Spark SQL -> shared plan.
+
+Accepts either SQL that ``pbt import`` generated (one CTE per Power Query step)
+or SQL written by hand. Each SELECT is broken into Power Query-shaped steps in
+SQL's logical order: FROM/JOIN -> WHERE -> GROUP BY -> HAVING -> SELECT ->
+DISTINCT -> ORDER BY -> LIMIT.
+"""
+
+from __future__ import annotations
+
+import re
+
+import sqlglot
+from sqlglot import exp
+
+from .. import ir
+from ..ir import Unsupported
+
+_SOURCE_BLOCK = re.compile(r"/\*\s*pbt:source[ \t]+(?P<name>[^\n]+)\n(?P<body>.*?)\*/", re.S)
+_RAW_BLOCK = re.compile(r"/\*\s*pbt:raw-m(?:[ \t]+after[ \t]+(?P<after>[^\n]+))?\n(?P<body>.*?)\*/", re.S)
+_CONNECTION = re.compile(r"^--\s*pbt:connection\s+(?P<m>.+)$", re.M)
+_QUERY_NAME = re.compile(r"^--\s*pbt: query (?P<q>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")", re.M)
+
+SQL_TYPES = {
+    "TEXT": "text", "VARCHAR": "text", "CHAR": "text", "NVARCHAR": "text",
+    "DOUBLE": "number", "FLOAT": "number", "REAL": "number",
+    "BIGINT": "int", "INT": "int", "SMALLINT": "int", "TINYINT": "int",
+    "DECIMAL": "decimal", "DATE": "date", "TIMESTAMP": "datetime", "TIMESTAMPNTZ": "datetime",
+    "TIMESTAMPLTZ": "datetime", "TIMESTAMPTZ": "datetime", "DATETIME": "datetime", "BOOLEAN": "bool",
+}
+
+AGG_FUNCS = {exp.Sum: "sum", exp.Avg: "avg", exp.Min: "min", exp.Max: "max"}
+
+
+def _unindent(text: str) -> str:
+    lines = text.rstrip().splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    indents = [len(l) - len(l.lstrip()) for l in lines if l.strip()]
+    cut = min(indents) if indents else 0
+    return "\n".join(l[cut:] for l in lines)
+
+
+def _parse_let(text: str):
+    """Split a stored `let ... in ...` back into raw bindings and body."""
+    from ..m import ast as m
+    from ..m.parser import parse
+
+    tree = parse(text)
+    if not isinstance(tree, m.Let):
+        return [], tree.raw
+    return [b.raw for b in tree.bindings], tree.body.raw
+
+
+class _Compiler:
+    def __init__(self, sql: str, name: str | None):
+        self.q = ir.Query(name=name or "Query")
+        self.taken: set[str] = set()
+        self.ctes: dict[str, str] = {}  # CTE name -> step name
+        self.preludes: dict[str, list[str]] = {}
+        self.sources: dict[tuple, str] = {}
+        self.sql = self.read_metadata(sql)
+
+    # ---------------------------------------------------------- metadata
+    def read_metadata(self, sql: str) -> str:
+        mt = _QUERY_NAME.search(sql)
+        if mt and self.q.name == "Query":
+            self.q.name = mt.group("q")[1:-1]
+        mt = _CONNECTION.search(sql)
+        if mt:
+            self.q.connection = mt.group("m").strip()
+        for mt in _SOURCE_BLOCK.finditer(sql):
+            bindings, _ = _parse_let(_unindent(mt.group("body")))
+            self.preludes[mt.group("name").strip()] = bindings
+        raw = _RAW_BLOCK.search(sql)
+        if raw:
+            bindings, body = _parse_let(_unindent(raw.group("body")))
+            self.q.tail = ir.RawTail(after=(raw.group("after") or "").strip(), bindings=bindings, body=body)
+        sql = _SOURCE_BLOCK.sub("", sql)
+        sql = _RAW_BLOCK.sub("", sql)
+        return sql
+
+    # ------------------------------------------------------------- steps
+    def new_step(self, base: str, op: ir.Op, input: str | None) -> str:
+        name = ir.unique_name(base, self.taken)
+        self.taken.add(name)
+        self.q.steps.append(ir.Step(name, op, input))
+        return name
+
+    def rename_step(self, old: str, new: str) -> None:
+        step = self.q.step(old)
+        step.name = new
+        self.taken.discard(old)
+        self.taken.add(new)
+        for s in self.q.steps:
+            if s.input == old:
+                s.input = new
+            if isinstance(s.op, ir.Join) and s.op.right == old:
+                s.op.right = new
+        for d in (self.sources, self.ctes):
+            for k, v in d.items():
+                if v == old:
+                    d[k] = new
+
+    def compile(self) -> ir.Query:
+        statements = [s for s in sqlglot.parse(self.sql, read="databricks") if s is not None]
+        if len(statements) != 1:
+            raise Unsupported(f"expected exactly one SELECT statement, found {len(statements)}")
+        tree = statements[0]
+        if not isinstance(tree, exp.Select):
+            raise Unsupported(f"{type(tree).__name__.upper()} queries are not supported yet (only SELECT)")
+        with_ = tree.args.get("with") or tree.args.get("with_")
+        if with_ is not None:
+            for cte in with_.expressions:
+                self.taken.add(cte.alias)
+            for cte in with_.expressions:
+                self.ctes[cte.alias] = self.compile_select(cte.this, cte.alias)
+            tree = tree.copy()
+            tree.set("with", None)
+            tree.set("with_", None)
+        out = self.compile_select(tree, None)
+        if self.q.tail and self.q.tail.after and out != self.q.tail.after \
+                and not self.q.has_step(self.q.tail.after) and out not in self.ctes.values() \
+                and not isinstance(self.q.step(out).op, ir.SOURCE_OPS):
+            self.rename_step(out, self.q.tail.after)
+            out = self.q.tail.after
+        self.q.output = out
+        return self.q
+
+    # ------------------------------------------------------------ sources
+    def source(self, node: exp.Expression) -> tuple[str, str]:
+        """Resolve a FROM/JOIN item to (step name, alias)."""
+        if isinstance(node, exp.Subquery):
+            step = self.compile_select(node.this, None)
+            return step, node.alias or step
+        if not isinstance(node, exp.Table):
+            raise Unsupported(f"{node.sql(dialect='databricks')} is not a supported table source")
+        name, db = node.name, node.args.get("db")
+        db = db.name if db is not None else None
+        alias = node.alias or name
+        if node.args.get("catalog") is not None:
+            raise Unsupported("three-part names (catalog.schema.table) need a Databricks connection; not supported yet")
+        if db is None and name in self.ctes:
+            return self.ctes[name], alias
+        key = (db, name)
+        if key in self.sources:
+            return self.sources[key], alias
+        if db is None and name in self.preludes:
+            step = name
+            self.taken.add(step)
+            self.q.steps.append(ir.Step(step, ir.SourcePrelude(self.preludes[name])))
+        elif db is not None:
+            step = self.new_step(f"{db}_{name}", ir.SourceTable(db, name), None)
+        else:
+            step = name
+            self.taken.add(step)
+            self.q.steps.append(ir.Step(step, ir.SourceQuery(name)))
+        self.sources[key] = step
+        return step, alias
+
+    # ------------------------------------------------------------ selects
+    def compile_select(self, sel: exp.Expression, target: str | None) -> str:
+        while isinstance(sel, (exp.Subquery, exp.Paren)):
+            sel = sel.this
+        if not isinstance(sel, exp.Select):
+            raise Unsupported(f"{type(sel).__name__.upper()} is not supported yet (only SELECT)")
+        for key in ("windows", "qualify", "laterals", "pivots", "offset"):
+            if sel.args.get(key):
+                raise Unsupported(f"{key.upper()} is not supported yet")
+        if any(sel.find_all(exp.Window)):
+            raise Unsupported("window functions (OVER ...) are not supported yet")
+        from_ = sel.args.get("from") or sel.args.get("from_")
+        if from_ is None:
+            raise Unsupported("a SELECT without FROM is not supported")
+        first_new = len(self.q.steps)
+        cur, left_alias = self.source(from_.this)
+        scope = _Scope(left_alias)
+
+        for join in sel.args.get("joins") or []:
+            cur = self.compile_join(sel, join, cur, scope)
+
+        where = sel.args.get("where")
+        if where is not None:
+            cur = self.new_step("Filtered Rows", ir.Filter(self.expr(where.this, scope)), cur)
+
+        group = sel.args.get("group")
+        has_agg = any(p.find(exp.AggFunc) for p in sel.expressions)
+        if group is not None or has_agg:
+            cur, out_names = self.compile_group(sel, cur, scope)
+        else:
+            if sel.args.get("having"):
+                raise Unsupported("HAVING without GROUP BY")
+            cur, out_names = self.compile_projection(sel, cur, scope)
+
+        if sel.args.get("distinct"):
+            if sel.args["distinct"].args.get("on"):
+                raise Unsupported("DISTINCT ON is not supported")
+            cur = self.new_step("Removed Duplicates", ir.Distinct(), cur)
+
+        order = sel.args.get("order")
+        if order is not None:
+            keys = []
+            for o in order.expressions:
+                col = o.this
+                if not isinstance(col, exp.Column):
+                    raise Unsupported(f"ORDER BY {col.sql(dialect='databricks')}: only columns are supported")
+                keys.append((scope.name(col, out_names), bool(o.args.get("desc"))))
+            cur = self.new_step("Sorted Rows", ir.Sort(keys), cur)
+
+        limit = sel.args.get("limit")
+        if limit is not None:
+            n = limit.expression if limit.expression is not None else limit.this
+            if not (isinstance(n, exp.Literal) and not n.is_string):
+                raise Unsupported("LIMIT must be a number")
+            cur = self.new_step("Kept First Rows", ir.Limit(int(n.this)), cur)
+
+        if target is not None:
+            created = [s.name for s in self.q.steps[first_new:]]
+            if cur in created and not isinstance(self.q.step(cur).op, ir.SourcePrelude):
+                if cur != target:
+                    self.taken.discard(target)
+                    self.rename_step(cur, target)
+                cur = target
+        return cur
+
+    def compile_join(self, sel: exp.Select, join: exp.Join, cur: str, scope: "_Scope") -> str:
+        side = (join.side or "").upper()
+        kind = (join.kind or "").upper()
+        if kind in ("CROSS", "SEMI") or (kind == "ANTI" and side != "LEFT"):
+            raise Unsupported(f"{(side + ' ' + kind).strip()} JOIN is not supported yet")
+        jkind = {"": "inner", "LEFT": "left", "RIGHT": "right", "FULL": "full"}[side]
+        if kind == "ANTI":
+            jkind = "left_anti"
+        right, ralias = self.source(join.this)
+
+        lkeys, rkeys = [], []
+        using = join.args.get("using")
+        if using:
+            for u in using:
+                lkeys.append(u.name)
+                rkeys.append(u.name)
+        else:
+            on = join.args.get("on")
+            if on is None:
+                raise Unsupported("joins need an ON or USING condition")
+            for cond in _conjuncts(on):
+                if not (isinstance(cond, exp.EQ) and isinstance(cond.this, exp.Column) and isinstance(cond.expression, exp.Column)):
+                    raise Unsupported(f"join condition {cond.sql(dialect='databricks')}: only column = column is supported")
+                a, b = cond.this, cond.expression
+                if a.table == ralias and b.table != ralias:
+                    a, b = b, a
+                if b.table != ralias:
+                    raise Unsupported(f"join condition {cond.sql(dialect='databricks')} must compare a left column to a {ralias} column")
+                lkeys.append(scope.name(a))
+                rkeys.append(b.name)
+
+        columns: list[tuple[str, str]] = []
+        if jkind != "left_anti":
+            # Columns pbt must expand: every ralias.col the query uses.
+            preferred: dict[str, str] = {}
+            for p in sel.expressions:
+                if isinstance(p, exp.Alias) and isinstance(p.this, exp.Column) and p.this.table == ralias:
+                    if isinstance(p.this.this, exp.Star):
+                        continue
+                    preferred.setdefault(p.this.name, p.alias)
+            for p in sel.expressions:
+                if isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star) and p.table == ralias):
+                    raise Unsupported(f"SELECT * across a join: pbt doesn't know {ralias}'s columns yet, so list the ones you need")
+            left_names = {c.name for c in sel.find_all(exp.Column) if c.table != ralias and not isinstance(c.this, exp.Star)}
+            seen = set()
+            for c in sel.find_all(exp.Column):
+                if c.table == ralias and not isinstance(c.this, exp.Star) and c.name not in seen:
+                    if _inside(c, join):
+                        continue
+                    seen.add(c.name)
+                    new = preferred.get(c.name, c.name)
+                    if new == c.name and new in left_names:
+                        new = f"{ralias}.{c.name}"
+                    columns.append((c.name, new))
+                    scope.map[(ralias, c.name)] = new
+        step = self.new_step(f"Expanded {right}" if columns else "Merged Queries",
+                             ir.Join(right, lkeys, rkeys, jkind, columns), cur)
+        scope.joined.add(ralias)
+        return step
+
+    def compile_projection(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, dict]:
+        star_excepts: list[str] | None = None
+        items: list[tuple[str, exp.Expression]] = []
+        for p in sel.expressions:
+            inner = p.this if isinstance(p, exp.Alias) else p
+            if isinstance(inner, exp.Star) or (isinstance(inner, exp.Column) and isinstance(inner.this, exp.Star)):
+                if isinstance(inner, exp.Column) and inner.table in scope.joined:
+                    raise Unsupported("SELECT r.* across a join: list the right-hand columns you need")
+                star = inner if isinstance(inner, exp.Star) else inner.this
+                excepts = star.args.get("except") or star.args.get("except_") or []
+                star_excepts = [scope.name(c) for c in excepts]
+                if star.args.get("replace") or star.args.get("replace_"):
+                    raise Unsupported("SELECT * REPLACE is not supported")
+                continue
+            name = p.alias_or_name
+            items.append((name, inner))
+
+        out_names: dict[str, str] = {}
+        if star_excepts is not None:
+            return self.compile_star(cur, star_excepts, items, scope), out_names
+
+        adds, selected, renames = [], [], []
+        for name, node in items:
+            if isinstance(node, exp.Column):
+                src = scope.name(node)
+                selected.append(src)
+                if src != name:
+                    renames.append((src, name))
+                out_names[name] = name
+            else:
+                adds.append((name, self.expr(node, scope)))
+                selected.append(name)
+                out_names[name] = name
+        for name, e in adds:
+            cur = self.new_step(f"Added {name}", ir.AddColumn(name, e, _declared(e)), cur)
+        cur = self.new_step("Selected Columns" if not adds else "Removed Other Columns", ir.SelectColumns(selected), cur)
+        if renames:
+            cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
+        return cur, out_names
+
+    def compile_star(self, cur: str, excepts: list[str], items, scope: "_Scope") -> str:
+        remaining = list(excepts)
+        casts, replaces, renames, adds = [], [], [], []
+        for name, node in items:
+            if isinstance(node, exp.Cast) and isinstance(node.this, exp.Column) \
+                    and scope.name(node.this) == name and name in remaining:
+                casts.append((name, _sql_type(node.args["to"])))
+                remaining.remove(name)
+                continue
+            if isinstance(node, exp.Column):
+                src = scope.name(node)
+                if src == name and src not in remaining:
+                    continue  # already present via * (e.g. a joined column)
+                if src in remaining and src != name:
+                    renames.append((src, name))
+                    remaining.remove(src)
+                    continue
+            e = self.expr(node, scope)
+            if name in remaining:
+                remaining.remove(name)
+                if _only_uses(e, name):
+                    replaces.append((name, e))
+                else:
+                    tmp = f"__pbt_{name}"
+                    adds.append((tmp, e))
+                    renames.append((tmp, name))
+                    remaining.append(name)
+            else:
+                adds.append((name, e))
+        if casts:
+            cur = self.new_step("Changed Type", ir.ChangeTypes(casts), cur)
+        if replaces:
+            cur = self.new_step("Transformed Columns", ir.ReplaceColumns(replaces), cur)
+        for name, e in adds:
+            cur = self.new_step(f"Added {name}" if not name.startswith("__pbt_") else "Added Custom",
+                                ir.AddColumn(name, e, _declared(e)), cur)
+        if remaining:
+            cur = self.new_step("Removed Columns", ir.RemoveColumns(remaining), cur)
+        if renames:
+            cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
+        return cur
+
+    def compile_group(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, dict]:
+        group = sel.args.get("group")
+        keys = []
+        for g in (group.expressions if group is not None else []):
+            if not isinstance(g, exp.Column):
+                raise Unsupported(f"GROUP BY {g.sql(dialect='databricks')}: group by columns only (add the column in an earlier step)")
+            keys.append(scope.name(g))
+
+        aggs: list[ir.Aggregate] = []
+        agg_names: dict[str, str] = {}  # aggregate SQL text -> output column
+        order: list[str] = []
+        renames: list[tuple[str, str]] = []
+        pre_adds: list[tuple[str, ir.Expr]] = []
+        for p in sel.expressions:
+            inner = p.this if isinstance(p, exp.Alias) else p
+            name = p.alias_or_name
+            if isinstance(inner, exp.Column) and scope.name(inner) in keys:
+                src = scope.name(inner)
+                order.append(src)
+                if src != name:
+                    renames.append((src, name))
+                continue
+            if not isinstance(inner, exp.AggFunc):
+                if inner.find(exp.AggFunc):
+                    raise Unsupported(f"{inner.sql(dialect='databricks')}: wrap aggregates in a later step (e.g. a CTE) rather than in an expression")
+                raise Unsupported(f"{inner.sql(dialect='databricks')} is neither grouped nor aggregated")
+            agg = self.aggregate(inner, name, scope, pre_adds)
+            if not isinstance(p, exp.Alias):
+                agg.name = name = f"{agg.func}_{agg.column}" if agg.column else "count"
+            aggs.append(agg)
+            agg_names[inner.sql(dialect="databricks")] = agg.name
+            order.append(agg.name)
+
+        for tmp, e in pre_adds:
+            cur = self.new_step("Added Custom", ir.AddColumn(tmp, e), cur)
+        cur = self.new_step("Grouped Rows", ir.Group(keys, aggs), cur)
+
+        having = sel.args.get("having")
+        if having is not None:
+            scope.aggregates = agg_names
+            pred = self.expr(having.this, scope)
+            scope.aggregates = {}
+            cur = self.new_step("Filtered Rows", ir.Filter(pred), cur)
+
+        natural = keys + [a.name for a in aggs]
+        if order != natural:
+            cur = self.new_step("Reordered Columns", ir.SelectColumns(order), cur)
+        if renames:
+            cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
+        out = {name: name for name in order}
+        for a, b in renames:
+            out[b] = b
+        return cur, out
+
+    def aggregate(self, node: exp.AggFunc, name: str, scope: "_Scope", pre_adds) -> ir.Aggregate:
+        if isinstance(node, exp.Count):
+            arg = node.this
+            if isinstance(arg, exp.Star):
+                return ir.Aggregate(name, "count_star", None)
+            if isinstance(arg, exp.Distinct):
+                cols = arg.expressions
+                if len(cols) != 1:
+                    raise Unsupported("COUNT(DISTINCT ...) over several columns is not supported")
+                return ir.Aggregate(name, "count_distinct", self.agg_column(cols[0], scope, pre_adds))
+            return ir.Aggregate(name, "count", self.agg_column(arg, scope, pre_adds))
+        for cls, func in AGG_FUNCS.items():
+            if type(node) is cls:
+                if isinstance(node.this, exp.Distinct):
+                    raise Unsupported(f"{func.upper()}(DISTINCT ...) is not supported")
+                return ir.Aggregate(name, func, self.agg_column(node.this, scope, pre_adds))
+        raise Unsupported(f"aggregate {node.sql(dialect='databricks')} is not supported yet")
+
+    def agg_column(self, node: exp.Expression, scope: "_Scope", pre_adds) -> str:
+        if isinstance(node, exp.Column):
+            return scope.name(node)
+        tmp = f"__pbt_agg{len(pre_adds) + 1}"
+        pre_adds.append((tmp, self.expr(node, scope)))
+        return tmp
+
+    # -------------------------------------------------------- expressions
+    def expr(self, node: exp.Expression, scope: "_Scope") -> ir.Expr:
+        sql = lambda n: n.sql(dialect="databricks")  # noqa: E731
+        if scope.aggregates and isinstance(node, exp.AggFunc):
+            key = sql(node)
+            if key in scope.aggregates:
+                return ir.Col(scope.aggregates[key])
+            raise Unsupported(f"HAVING {key}: only aggregates that are also in the SELECT list are supported")
+        if isinstance(node, exp.Paren):
+            return self.expr(node.this, scope)
+        if isinstance(node, exp.Column):
+            if isinstance(node.this, exp.Star):
+                raise Unsupported("* is not allowed here")
+            return ir.Col(scope.name(node))
+        if isinstance(node, exp.Literal):
+            if node.is_string:
+                return ir.Lit(node.this, "text")
+            text = node.this
+            return ir.Lit(float(text) if any(c in text for c in ".eE") else int(text), "number")
+        if isinstance(node, exp.Boolean):
+            return ir.Lit(bool(node.this), "bool")
+        if isinstance(node, exp.Null):
+            return ir.Lit(None, "null")
+        binops = {exp.EQ: "=", exp.NEQ: "<>", exp.GT: ">", exp.GTE: ">=", exp.LT: "<", exp.LTE: "<=",
+                  exp.And: "and", exp.Or: "or", exp.Add: "+", exp.Sub: "-", exp.Mul: "*", exp.Div: "/",
+                  exp.DPipe: "concat"}
+        for cls, op in binops.items():
+            if type(node) is cls:
+                if op in ("=", "<>") and isinstance(node.expression, exp.Null):
+                    raise Unsupported(f"{sql(node)} is never true in SQL; use IS NULL / IS NOT NULL")
+                return ir.BinOp(op, self.expr(node.this, scope), self.expr(node.expression, scope))
+        if isinstance(node, exp.Is):
+            if not isinstance(node.expression, exp.Null):
+                raise Unsupported(f"{sql(node)} is not supported")
+            return ir.IsNull(self.expr(node.this, scope))
+        if isinstance(node, exp.Not):
+            if isinstance(node.this, exp.Is) and isinstance(node.this.expression, exp.Null):
+                return ir.IsNull(self.expr(node.this.this, scope), negated=True)
+            return ir.Not(self.expr(node.this, scope))
+        if isinstance(node, exp.Neg):
+            inner = self.expr(node.this, scope)
+            if isinstance(inner, ir.Lit) and inner.kind == "number":
+                return ir.Lit(-inner.value, "number")
+            return ir.Call("neg", (inner,))
+        if isinstance(node, exp.Cast):
+            to = _sql_type(node.args["to"])
+            if isinstance(node.this, exp.Literal) and node.this.is_string and to in ("date", "datetime"):
+                return ir.Lit(node.this.this, to)
+            return ir.Cast(self.expr(node.this, scope), to)
+        if isinstance(node, exp.Case):
+            if node.this is not None:
+                raise Unsupported("CASE <value> WHEN ... is not supported; use CASE WHEN <condition>")
+            result = self.expr(node.args["default"], scope) if node.args.get("default") else ir.Lit(None, "null")
+            for when in reversed(node.args["ifs"]):
+                result = ir.Case(self.expr(when.this, scope), self.expr(when.args["true"], scope), result)
+            return result
+        if isinstance(node, exp.If):
+            false = node.args.get("false")
+            return ir.Case(self.expr(node.this, scope), self.expr(node.args["true"], scope),
+                           self.expr(false, scope) if false is not None else ir.Lit(None, "null"))
+        if isinstance(node, exp.In):
+            if node.args.get("query"):
+                raise Unsupported("IN (subquery) is not supported yet")
+            return ir.InList(self.expr(node.this, scope), tuple(self.expr(x, scope) for x in node.expressions))
+        if isinstance(node, exp.Like):
+            return self.like(node, scope)
+        if isinstance(node, exp.Coalesce):
+            return ir.Call("coalesce", tuple(self.expr(x, scope) for x in [node.this, *node.expressions]))
+        if isinstance(node, exp.ConcatWs):
+            return ir.Call("concat_ws", tuple(self.expr(x, scope) for x in node.expressions))
+        if isinstance(node, exp.Concat):
+            parts = [self.expr(x, scope) for x in node.expressions]
+            result = parts[0]
+            for p in parts[1:]:
+                result = ir.BinOp("concat", result, p)
+            return result
+        if isinstance(node, exp.Substring):
+            length = node.args.get("length")
+            if length is None:
+                raise Unsupported("SUBSTRING without a length is not supported")
+            return ir.Call("substr", (self.expr(node.this, scope), self.expr(node.args["start"], scope), self.expr(length, scope)))
+        if isinstance(node, exp.Round):
+            digits = node.args.get("decimals")
+            return ir.Call("round", (self.expr(node.this, scope), self.expr(digits, scope) if digits else ir.Lit(0, "number")))
+        if isinstance(node, exp.TsOrDsAdd):
+            unit = node.args.get("unit")
+            if unit is not None and unit.name.upper() not in ("DAY", ""):
+                raise Unsupported(f"date arithmetic in {unit.name} is not supported yet")
+            return ir.Call("date_add", (self.expr(node.this, scope), self.expr(node.expression, scope)))
+        if isinstance(node, (exp.Year, exp.Month, exp.Day)):
+            inner = node.this
+            if isinstance(inner, exp.TsOrDsToDate):
+                inner = inner.this
+            return ir.Call(type(node).__name__.lower(), (self.expr(inner, scope),))
+        simple = {exp.Upper: "upper", exp.Lower: "lower", exp.Trim: "trim", exp.Length: "length",
+                  exp.Abs: "abs", exp.Left: "left", exp.Right: "right", exp.Contains: "contains",
+                  exp.StartsWith: "startswith", exp.EndsWith: "endswith", exp.Replace: "replace"}
+        for cls, name in simple.items():
+            if type(node) is cls:
+                if isinstance(node, exp.Trim) and node.args.get("position"):
+                    raise Unsupported("LTRIM/RTRIM are not supported yet")
+                args = [a for a in (node.this, node.args.get("expression"), node.args.get("replacement")) if a is not None]
+                return ir.Call(name, tuple(self.expr(a, scope) for a in args))
+        if isinstance(node, exp.Anonymous) and node.name.lower() == "bround":
+            args = [self.expr(a, scope) for a in node.expressions]
+            if len(args) == 1:
+                args.append(ir.Lit(0, "number"))
+            return ir.Call("bround", tuple(args))
+        if isinstance(node, exp.AggFunc):
+            raise Unsupported(f"{sql(node)}: aggregates need GROUP BY context")
+        if isinstance(node, (exp.Subquery, exp.Exists)):
+            raise Unsupported(f"subqueries in expressions are not supported yet: {sql(node)}")
+        raise Unsupported(f"{sql(node)} has no Power Query translation yet")
+
+    def like(self, node: exp.Like, scope: "_Scope") -> ir.Expr:
+        pattern = node.expression
+        if not (isinstance(pattern, exp.Literal) and pattern.is_string):
+            raise Unsupported("LIKE needs a literal pattern")
+        p = pattern.this
+        core = p.strip("%")
+        if "_" in core or "%" in core or "\\" in core:
+            raise Unsupported(f"LIKE '{p}': only 'abc%', '%abc' and '%abc%' patterns are supported")
+        subject = self.expr(node.this, scope)
+        lit = ir.Lit(core, "text")
+        starts, ends = p.startswith("%"), p.endswith("%")
+        if starts and ends:
+            return ir.Call("contains", (subject, lit))
+        if ends:
+            return ir.Call("startswith", (subject, lit))
+        if starts:
+            return ir.Call("endswith", (subject, lit))
+        return ir.BinOp("=", subject, lit)
+
+
+class _Scope:
+    """Column name resolution for one SELECT (handles join aliases)."""
+
+    def __init__(self, left_alias: str):
+        self.left = left_alias
+        self.map: dict[tuple[str, str], str] = {}
+        self.joined: set[str] = set()
+        self.aggregates: dict[str, str] = {}
+
+    def name(self, col: exp.Column, aliases: dict | None = None) -> str:
+        table = col.table
+        if table and (table, col.name) in self.map:
+            return self.map[(table, col.name)]
+        if table and table in self.joined:
+            raise Unsupported(f"{table}.{col.name} isn't available here")
+        return col.name
+
+
+def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.And):
+        return _conjuncts(node.this) + _conjuncts(node.expression)
+    return [node]
+
+
+def _inside(node: exp.Expression, container: exp.Expression) -> bool:
+    p = node.parent
+    while p is not None:
+        if p is container:
+            return True
+        p = p.parent
+    return False
+
+
+def _sql_type(dt: exp.DataType) -> str:
+    name = dt.this.name if hasattr(dt.this, "name") else str(dt.this)
+    name = name.upper().replace("TYPE.", "")
+    if name in SQL_TYPES:
+        return SQL_TYPES[name]
+    raise Unsupported(f"type {dt.sql(dialect='databricks')} is not supported yet")
+
+
+def _declared(e: ir.Expr) -> str | None:
+    return e.type if isinstance(e, ir.Cast) else None
+
+
+def _only_uses(e: ir.Expr, col: str) -> bool:
+    cols = set()
+
+    def walk(x):
+        if isinstance(x, ir.Col):
+            cols.add(x.name)
+        for v in getattr(x, "__dict__", {}).values():
+            if isinstance(v, ir.Expr):
+                walk(v)
+            elif isinstance(v, tuple):
+                for i in v:
+                    if isinstance(i, ir.Expr):
+                        walk(i)
+
+    walk(e)
+    return cols <= {col}
+
+
+def sql_to_ir(sql: str, name: str | None = None) -> ir.Query:
+    """Compile a Spark SQL script (with optional pbt comments) into a plan.
+
+    Raises ``ir.Unsupported`` with a human-readable reason when part of the
+    SQL has no Power Query equivalent.
+    """
+    try:
+        return _Compiler(sql, name).compile()
+    except sqlglot.errors.ParseError as exc:
+        raise Unsupported(f"couldn't parse the SQL: {exc}") from exc

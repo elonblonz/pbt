@@ -1,0 +1,278 @@
+"""The shared query plan that every frontend parses into and every backend emits from.
+
+A query is a list of named steps (mirroring Power Query's "Applied Steps").
+Each step names its input step, so the plan is a small DAG: joins can refer to
+any earlier step, another query, or a source table.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+# --------------------------------------------------------------------------- types
+# Canonical column types and how each language spells them.
+TYPES = ("text", "number", "int", "decimal", "date", "datetime", "bool")
+
+
+# --------------------------------------------------------------------- expressions
+class Expr:
+    pass
+
+
+@dataclass(frozen=True)
+class Col(Expr):
+    name: str
+
+
+@dataclass(frozen=True)
+class Lit(Expr):
+    value: object
+    kind: str  # number | text | bool | null | date | datetime
+
+
+@dataclass(frozen=True)
+class BinOp(Expr):
+    op: str  # = <> < > <= >= and or + - * / concat
+    left: Expr
+    right: Expr
+
+
+@dataclass(frozen=True)
+class Not(Expr):
+    operand: Expr
+
+
+@dataclass(frozen=True)
+class IsNull(Expr):
+    operand: Expr
+    negated: bool = False
+
+
+@dataclass(frozen=True)
+class Call(Expr):
+    """A scalar function with a canonical name (see FUNCTIONS)."""
+
+    name: str
+    args: tuple[Expr, ...]
+
+
+@dataclass(frozen=True)
+class Case(Expr):
+    cond: Expr
+    then: Expr
+    else_: Expr
+
+
+@dataclass(frozen=True)
+class InList(Expr):
+    operand: Expr
+    items: tuple[Expr, ...]
+
+
+@dataclass(frozen=True)
+class Cast(Expr):
+    operand: Expr
+    type: str
+
+
+# Canonical scalar functions and their arity (None = variadic).
+FUNCTIONS = {
+    "upper": 1, "lower": 1, "trim": 1, "length": 1,
+    "left": 2, "right": 2, "substr": 3,  # substr is 1-based like SQL
+    "contains": 2, "startswith": 2, "endswith": 2, "replace": 3,
+    "round": 2,   # half away from zero (SQL ROUND)
+    "bround": 2,  # half to even (M Number.Round default, Spark bround)
+    "abs": 1, "neg": 1,
+    "year": 1, "month": 1, "day": 1, "date_add": 2,
+    "coalesce": None,
+    "concat_ws": None,  # separator first; skips nulls (M Text.Combine)
+}
+
+# Aggregate functions used by Group.
+AGGREGATES = ("sum", "avg", "min", "max", "count", "count_star", "count_distinct")
+
+
+# --------------------------------------------------------------------------- steps
+class Op:
+    pass
+
+
+@dataclass
+class SourceTable(Op):
+    """A table reached through the query's connection, e.g. dbo.Orders."""
+
+    schema: str | None
+    table: str
+
+
+@dataclass
+class SourceQuery(Op):
+    """Another Power Query query in the same model, referenced by name."""
+
+    name: str
+
+
+@dataclass
+class SourcePrelude(Op):
+    """Source steps pbt keeps as raw M (Excel/CSV/SharePoint/native queries...).
+
+    ``bindings`` are the raw ``name = expr`` texts; the step's own name is the
+    last binding's name.
+    """
+
+    bindings: list[str]
+
+
+@dataclass
+class Filter(Op):
+    predicate: Expr
+
+
+@dataclass
+class AddColumn(Op):
+    name: str
+    expr: Expr
+    type: str | None = None  # declared column type (M's `type` argument / SQL CAST)
+
+
+@dataclass
+class ReplaceColumns(Op):
+    """Transform existing columns in place: each expr may only use Col(its column)."""
+
+    items: list[tuple[str, Expr]]
+
+
+@dataclass
+class SelectColumns(Op):
+    columns: list[str]
+
+
+@dataclass
+class RemoveColumns(Op):
+    columns: list[str]
+
+
+@dataclass
+class RenameColumns(Op):
+    pairs: list[tuple[str, str]]
+
+
+@dataclass
+class ChangeTypes(Op):
+    pairs: list[tuple[str, str]]  # (column, canonical type)
+
+
+@dataclass
+class Aggregate:
+    name: str
+    func: str  # one of AGGREGATES
+    column: str | None  # None only for count_star
+
+
+@dataclass
+class Group(Op):
+    keys: list[str]
+    aggregates: list[Aggregate]
+
+
+@dataclass
+class Sort(Op):
+    keys: list[tuple[str, bool]]  # (column, descending)
+
+
+@dataclass
+class Limit(Op):
+    count: int
+
+
+@dataclass
+class Distinct(Op):
+    pass
+
+
+@dataclass
+class Join(Op):
+    right: str  # step name of the right-hand input
+    left_keys: list[str]
+    right_keys: list[str]
+    kind: str  # inner | left | right | full | left_anti | right_anti
+    columns: list[tuple[str, str]]  # right-hand columns to keep: (column, new name)
+    merge_step: str | None = None  # M only: name of the Table.NestedJoin step
+    nested_column: str | None = None  # M only: name of the temporary nested column
+
+
+@dataclass
+class Step:
+    name: str
+    op: Op
+    input: str | None = None  # name of the input step (None for sources)
+
+
+SOURCE_OPS = (SourceTable, SourceQuery, SourcePrelude)
+
+
+# --------------------------------------------------------------------- diagnostics
+@dataclass
+class Flag:
+    """A step pbt could not translate."""
+
+    step: str
+    reason: str
+
+    def __str__(self) -> str:
+        return f"{self.step}: {self.reason}"
+
+
+@dataclass
+class RawTail:
+    """Steps from the first untranslatable one onwards, kept verbatim as M."""
+
+    after: str  # the translated step the tail continues from
+    bindings: list[str]  # raw `name = expr` texts
+    body: str  # raw text after `in`
+
+
+@dataclass
+class Query:
+    name: str = "Query"
+    steps: list[Step] = field(default_factory=list)
+    output: str | None = None
+    connection: str | None = None  # raw M, e.g. Sql.Database("srv", "db")
+    tail: RawTail | None = None
+    flags: list[Flag] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def step(self, name: str) -> Step:
+        for s in self.steps:
+            if s.name == name:
+                return s
+        raise KeyError(name)
+
+    def has_step(self, name: str) -> bool:
+        return any(s.name == name for s in self.steps)
+
+    @property
+    def status(self) -> str:
+        """full | partial | failed"""
+        if not self.flags:
+            return "full"
+        translated = [s for s in self.steps if not isinstance(s.op, SOURCE_OPS)]
+        return "partial" if translated else "failed"
+
+
+class Unsupported(Exception):
+    """Raised by frontends when a construct has no translation."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def unique_name(base: str, taken: set[str]) -> str:
+    """Power Query style de-duplication: 'Filtered Rows', 'Filtered Rows1', ..."""
+    if base not in taken:
+        return base
+    i = 1
+    while f"{base}{i}" in taken:
+        i += 1
+    return f"{base}{i}"

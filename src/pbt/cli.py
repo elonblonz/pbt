@@ -1,0 +1,103 @@
+"""pbt command line."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import typer
+
+from . import __version__, ir
+from .project import build_model, check_model, compile_sql, convert_m, import_model
+
+app = typer.Typer(help="pbt: edit Power Query as Spark SQL or PySpark, and compile it back to M.",
+                  no_args_is_help=True, add_completion=False)
+
+ICONS = {"full": "✔", "ok": "✔", "written": "✎", "partial": "◐", "failed": "✘", "error": "✘",
+         "stale": "!", "edited": "!", "skipped": "·"}
+
+
+def _report(results) -> None:
+    width = max((len(r.name) for r in results), default=0)
+    for r in results:
+        typer.echo(f"{ICONS.get(r.status, '?')} {r.name.ljust(width)}  {r.status}")
+        for d in r.detail:
+            typer.echo(f"    {d}")
+
+
+@app.command()
+def convert(
+    file: Path = typer.Argument(..., help="A .m/.pq file (M -> SQL/PySpark) or a .sql file (SQL -> M)."),
+    to: str = typer.Option(None, "--to", help="sql | pyspark | m (default: sql for M input, m for SQL input)."),
+    name: str = typer.Option(None, "--name", help="Query name (default: the file name)."),
+) -> None:
+    """Convert one query file and print the result."""
+    text = file.read_text(encoding="utf-8")
+    qname = name or file.stem
+    if file.suffix.lower() == ".sql":
+        if to not in (None, "m"):
+            raise typer.BadParameter("SQL input can only be converted to M")
+        try:
+            typer.echo(compile_sql(text, qname))
+        except (ir.Unsupported, ValueError) as exc:
+            typer.echo(f"✘ can't convert: {getattr(exc, 'reason', exc)}", err=True)
+            raise typer.Exit(1)
+        return
+    lang = to or "sql"
+    if lang not in ("sql", "pyspark"):
+        raise typer.BadParameter("M input can be converted to sql or pyspark")
+    out, q = convert_m(text, qname, lang)
+    typer.echo(out, nl=False)
+    for f in q.flags:
+        typer.echo(f"◐ {f}", err=True)
+
+
+@app.command("import")
+def import_(
+    model: Path = typer.Argument(..., help="A *.SemanticModel folder (or the PBIP project folder)."),
+    out: Path = typer.Option(Path("queries"), "--out", help="Where to write the query files."),
+    lang: str = typer.Option("sql", "--lang", help="sql | pyspark"),
+    force: bool = typer.Option(False, "--force", help="Overwrite existing query files."),
+) -> None:
+    """Convert every Power Query in a model into editable SQL (or PySpark) files."""
+    results = import_model(model, out, lang, force)
+    _report(results)
+    counts = {s: sum(r.status == s for r in results) for s in ("full", "partial", "failed")}
+    typer.echo(f"\n{counts['full']} converted, {counts['partial']} partly converted (rest kept as M), "
+               f"{counts['failed']} not converted. Files in {out}/")
+
+
+@app.command()
+def build(
+    model: Path = typer.Argument(..., help="A *.SemanticModel folder (or the PBIP project folder)."),
+    queries: Path = typer.Option(Path("queries"), "--queries", help="Folder of .sql query files."),
+) -> None:
+    """Compile query files to M and write them into the model's TMDL."""
+    results = build_model(model, queries)
+    _report(results)
+    if any(r.status == "error" for r in results):
+        raise typer.Exit(1)
+
+
+@app.command()
+def check(
+    model: Path = typer.Argument(..., help="A *.SemanticModel folder (or the PBIP project folder)."),
+    queries: Path = typer.Option(Path("queries"), "--queries", help="Folder of .sql query files."),
+) -> None:
+    """Fail if generated M is out of date or was edited by hand (for CI)."""
+    results = check_model(model, queries)
+    _report(results)
+    if not results:
+        typer.echo("no pbt-generated queries in this model")
+    if any(r.status in ("stale", "edited", "error") for r in results):
+        raise typer.Exit(1)
+
+
+@app.command()
+def version() -> None:
+    """Print the pbt version."""
+    typer.echo(__version__)
+
+
+def main() -> None:  # pragma: no cover
+    sys.exit(app())
