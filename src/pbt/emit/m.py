@@ -173,6 +173,7 @@ class _Emitter:
         self.q = q
         self.lines: list[str] = []
         self.taken = {s.name for s in q.steps}
+        self.nav_steps: dict[tuple, str] = {}  # (catalog,) / (catalog, schema) -> navigation step
 
     def bind(self, name: str, text: str) -> None:
         self.lines.append(f"{m_ident(name)} = {text}")
@@ -187,6 +188,7 @@ class _Emitter:
                 raise ValueError(
                     f"the query reads {'.'.join(p for p in (t.schema, t.table) if p)} but has no connection; "
                     "add a line like: -- pbt:connection Sql.Database(\"server\", \"database\")")
+            self._check_connection(q)
             conn_name = "Source" if "Source" not in self.taken else ir.unique_name("Source", self.taken)
             self.taken.add(conn_name)
             self.bind(conn_name, q.connection)
@@ -200,15 +202,51 @@ class _Emitter:
                 self.bind(q.tail.after, m_ident(output))
             self.lines.extend(q.tail.bindings)
             body = q.tail.body
+            if not self.lines:
+                return body  # the whole query is raw M without a let (e.g. M pbt couldn't parse)
         else:
             body = m_ident(output) if output else "null"
         return m_let(self.lines, body)
+
+    def _check_connection(self, q: ir.Query) -> None:
+        databricks = ir.is_databricks(q.connection)
+        for s in q.steps:
+            t = s.op
+            if not isinstance(t, ir.SourceTable):
+                continue
+            if t.catalog is not None and not databricks:
+                raise ValueError(
+                    f"{t.dotted} is a three-part name (catalog.schema.table), which needs a Databricks "
+                    "connection; use a line like: -- pbt:connection Databricks.Catalogs(\"host\", \"http-path\", "
+                    "[Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null])")
+            if databricks and (t.catalog is None or t.schema is None):
+                raise ValueError(
+                    f"{t.dotted}: on a Databricks connection, name tables as catalog.schema.table")
+
+    def _databricks_nav(self, op: ir.SourceTable, name: str, conn_name: str) -> None:
+        """Source -> catalog -> schema -> table, sharing catalog/schema steps within the query."""
+        cat_key, sch_key = (op.catalog,), (op.catalog, op.schema)
+        if cat_key not in self.nav_steps:
+            cat_step = ir.unique_name(f"{op.catalog}_Database", self.taken)
+            self.taken.add(cat_step)
+            self.nav_steps[cat_key] = cat_step
+            self.bind(cat_step, f'{m_ident(conn_name)}{{[Name={m_text(op.catalog)},Kind="Database"]}}[Data]')
+        if sch_key not in self.nav_steps:
+            sch_step = ir.unique_name(f"{op.schema}_Schema", self.taken)
+            self.taken.add(sch_step)
+            self.nav_steps[sch_key] = sch_step
+            self.bind(sch_step, f'{m_ident(self.nav_steps[cat_key])}{{[Name={m_text(op.schema)},Kind="Schema"]}}[Data]')
+        parent = m_ident(self.nav_steps[sch_key])
+        self.bind(name, f"{parent}{{[Name={m_text(op.table)},Kind={m_text(op.kind)}]}}[Data]")
 
     def step(self, step: ir.Step, conn_name: str | None) -> None:
         op = step.op
         src = m_ident(step.input) if step.input else None
         name = step.name
         if isinstance(op, ir.SourceTable):
+            if op.catalog is not None:
+                self._databricks_nav(op, name, conn_name)
+                return
             key = (f'[Schema={m_text(op.schema)},Item={m_text(op.table)}]' if op.schema
                    else f'[Item={m_text(op.table)}]')
             self.bind(name, f"{conn_name}{{{key}}}[Data]")

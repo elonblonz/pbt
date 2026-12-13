@@ -10,6 +10,7 @@ raw M, so nothing is ever lost.
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import dataclass
 
 from .. import ir
 from ..ir import Unsupported
@@ -85,7 +86,7 @@ JOIN_KINDS = {
     "JoinKind.FullOuter": "full", "JoinKind.LeftAnti": "left_anti", "JoinKind.RightAnti": "right_anti",
 }
 
-STEP_DEFAULTS = {"Sql.Database", "Sql.Databases"}
+STEP_DEFAULTS = {"Sql.Database", "Sql.Databases", *ir.DATABRICKS_CONNECTORS}
 
 # Connector / file-parsing namespaces whose steps form the query's source.
 SOURCE_NAMESPACES = {
@@ -104,12 +105,21 @@ def _func_name(node: m.Node) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _NavPartial:
+    """Navigation that has reached a Databricks catalog or schema, not yet a table."""
+
+    catalog: str | None
+    schema: str | None
+
+
 class _Converter:
     def __init__(self, name: str):
         self.q = ir.Query(name=name)
         self.aliases: dict[str, str] = {}
         self.bindings: dict[str, m.Binding] = {}
         self.connection_step: str | None = None
+        self.partial_nav: dict[str, _NavPartial] = {}
 
     # ------------------------------------------------------------- utilities
     def resolve(self, name: str) -> str:
@@ -137,24 +147,75 @@ class _Converter:
         raise Unsupported("its input is a nested expression; split it into its own step")
 
     def navigation(self, node: m.Node, step_name: str | None = None) -> str | None:
-        """Source{[Schema="dbo",Item="Orders"]}[Data] against the SQL connection."""
+        """Navigation from the connection to a table.
+
+        SQL Server: ``Source{[Schema="dbo",Item="Orders"]}[Data]``.
+        Databricks: ``Source{[Name="main",Kind="Database"]}[Data]``, then
+        ``{[Name="sales",Kind="Schema"]}``, then ``{[Name="orders",Kind="Table"]}``,
+        either as separate steps or chained in one expression.
+
+        Returns the step name of the source table. A step that only navigates to
+        a catalog or schema is remembered and also returns its own name.
+        """
+        state = self._nav_state(node)
+        if state is None:
+            return None
+        if isinstance(state, _NavPartial):
+            if step_name is None:
+                raise Unsupported("navigates to a catalog or schema rather than a table")
+            self.partial_nav[step_name] = state
+            return step_name
+        if step_name is None:
+            if state.catalog is not None:
+                base = f"{state.table}_{state.kind}"
+            else:
+                base = f"{state.schema}_{state.table}" if state.schema else state.table
+            step_name = ir.unique_name(base, {s.name for s in self.q.steps})
+        self.add(step_name, state)
+        return step_name
+
+    def _nav_state(self, node: m.Node) -> "ir.SourceTable | _NavPartial | None":
         if not (isinstance(node, m.FieldAccess) and node.name == "Data"
                 and isinstance(node.target, m.ItemAccess)
-                and isinstance(node.target.target, m.Ident)
                 and isinstance(node.target.key, m.RecordExpr)):
             return None
-        if self.resolve(node.target.target.name) != self.connection_step:
+        base_node = node.target.target
+        if isinstance(base_node, m.Ident):
+            base_name = self.resolve(base_node.name)
+            if base_name == self.connection_step:
+                base = _NavPartial(None, None)
+            elif base_name in self.partial_nav:
+                base = self.partial_nav[base_name]
+            else:
+                return None
+        else:
+            base = self._nav_state(base_node)
+            if not isinstance(base, _NavPartial):
+                return None
+        fields = {}
+        for k, v in node.target.key.fields:
+            if not (isinstance(v, m.Literal) and v.kind == "text"):
+                return None
+            fields[k] = v.value
+
+        if ir.is_databricks(self.q.connection):
+            if set(fields) != {"Name", "Kind"}:
+                return None
+            kind, name = fields["Kind"], fields["Name"]
+            if kind == "Database" and base.catalog is None and base.schema is None:
+                return _NavPartial(name, None)
+            if kind == "Schema" and base.catalog is not None and base.schema is None:
+                return _NavPartial(base.catalog, name)
+            if kind in ("Table", "View") and base.catalog is not None and base.schema is not None:
+                return ir.SourceTable(base.schema, name, catalog=base.catalog, kind=kind)
             return None
-        fields = {k: v for k, v in node.target.key.fields}
-        item = fields.get("Item")
-        schema = fields.get("Schema")
-        if not isinstance(item, m.Literal) or item.kind != "text":
+
+        # SQL Server style: one step straight from the connection.
+        if base.catalog is not None or base.schema is not None:
             return None
-        schema_name = schema.value if isinstance(schema, m.Literal) else None
-        name = step_name or (f"{schema_name}_{item.value}" if schema_name else item.value)
-        name = ir.unique_name(name, {s.name for s in self.q.steps}) if step_name is None else name
-        self.add(name, ir.SourceTable(schema_name, item.value))
-        return name
+        if "Item" not in fields or not set(fields) <= {"Schema", "Item"}:
+            return None
+        return ir.SourceTable(fields.get("Schema"), fields["Item"])
 
     # ------------------------------------------------------------- top level
     def convert(self, tree: m.Node) -> ir.Query:
@@ -218,6 +279,7 @@ class _Converter:
                 return n
             self.q.connection = None
             self.connection_step = None
+            self.partial_nav.clear()
             self.q.steps.clear()
         if n == 1 and isinstance(first.expr, m.Ident) and first.expr.name not in self.bindings:
             self.add(first.name, ir.SourceQuery(first.expr.name))

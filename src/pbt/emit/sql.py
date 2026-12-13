@@ -28,6 +28,9 @@ RESERVED = {
 
 _SIMPLE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+# Column name of the placeholder SELECT written when nothing could be translated.
+UNTRANSLATED = "pbt_untranslated"
+
 
 def ident(name: str) -> str:
     if _SIMPLE.match(name) and name.lower() not in RESERVED:
@@ -119,7 +122,7 @@ class _Emitter:
     def body(self, step: ir.Step) -> str | None:
         op, src = step.op, (self.ref(step.input) if step.input else None)
         if isinstance(op, ir.SourceTable):
-            self.refs[step.name] = ".".join(ident(p) for p in (op.schema, op.table) if p)
+            self.refs[step.name] = ".".join(ident(p) for p in (op.catalog, op.schema, op.table) if p)
             return None
         if isinstance(op, ir.SourceQuery):
             self.refs[step.name] = ident(op.name)
@@ -179,6 +182,12 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
     out: list[str] = [f"-- pbt: query {q.name!r}. Each CTE is one Power Query step; `pbt build` compiles this back to M."]
     if q.connection:
         out.append(f"-- pbt:connection {q.connection}")
+    views = []
+    for s in q.steps:
+        if isinstance(s.op, ir.SourceTable) and s.op.kind == "View" and s.op.dotted not in views:
+            views.append(s.op.dotted)
+    for v in views:
+        out.append(f"-- pbt:view {v}")
     for f in q.flags:
         out.append(f"-- pbt:flag {f}")
     for w in q.warnings:
@@ -198,8 +207,10 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
     if q.output is None:
         # Nothing translated at all: keep everything as raw M.
         if q.tail:
-            out.append(_comment_block("raw-m", [m_let(q.tail.bindings, q.tail.body)]))
-        out.append("SELECT NULL AS pbt_untranslated -- see pbt:flag above")
+            # Without bindings (e.g. M pbt couldn't parse) the body is the whole query text.
+            raw = m_let(q.tail.bindings, q.tail.body) if q.tail.bindings else q.tail.body
+            out.append(_comment_block("raw-m", [raw]))
+        out.append(f"SELECT NULL AS {UNTRANSLATED} -- see pbt:flag above")
         return "\n".join(out) + "\n"
 
     if ctes:

@@ -69,11 +69,38 @@ Table names resolve like this:
 | In SQL | Becomes in M |
 |---|---|
 | `dbo.Orders` | `Source{[Schema="dbo",Item="Orders"]}[Data]` on the `-- pbt:connection` |
+| `main.sales.orders` (Databricks connection) | Unity Catalog navigation: `main_Database` → `sales_Schema` → `orders_Table` |
 | `Customers` (bare name) | a reference to the **Customers** query in the model |
 | a name from a `/* pbt:source … */` block | the raw M source steps in that block (Excel, CSV, SharePoint, native queries…) |
 | a CTE name | that step |
 
 You can also write SQL from scratch: `SELECT … FROM … JOIN … WHERE … GROUP BY … HAVING … ORDER BY … LIMIT` compiles to the equivalent Power Query steps.
+
+### Databricks (Unity Catalog)
+
+Queries built with the Azure Databricks connector (`Databricks.Catalogs`, or `DatabricksMultiCloud.Catalogs`) navigate catalog → schema → table. pbt reads that as a three-part name and writes the same navigation steps back:
+
+```sql
+-- pbt:connection Databricks.Catalogs("adb-1111111111111111.1.azuredatabricks.net", "/sql/1.0/warehouses/0000000000000000", [Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null])
+-- pbt:view main.sales.v_customers
+SELECT o.region, c.segment, SUM(o.amount) AS revenue
+FROM main.sales.orders o
+JOIN main.sales.v_customers c ON o.customer_id = c.customer_id
+GROUP BY o.region, c.segment
+```
+
+```text
+main_Database    = Source{[Name="main",Kind="Database"]}[Data],
+sales_Schema     = main_Database{[Name="sales",Kind="Schema"]}[Data],
+orders_Table     = sales_Schema{[Name="orders",Kind="Table"]}[Data],
+v_customers_View = sales_Schema{[Name="v_customers",Kind="View"]}[Data],
+...
+```
+
+- Tables in the same catalog and schema share one catalog step and one schema step.
+- Power BI looks up views with `Kind="View"`, so `pbt import` lists each view in a `-- pbt:view` line. If you add a view to hand-written SQL, add that line too, or pbt navigates to it as a table.
+- On a Databricks connection, name every table as `catalog.schema.table`. Three-part names on any other connection are rejected with an explanation.
+- Native queries (`Databricks.Query`, `Value.NativeQuery`) are kept as raw M source steps.
 
 ## What converts
 
@@ -141,8 +168,10 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 
 ## Roadmap
 
+The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
+
 - PySpark → M (read PySpark DataFrame chains back in)
-- Databricks connector sources (`catalog.schema.table`), `UNION ALL` ⇄ `Table.Combine`
+- `UNION ALL` ⇄ `Table.Combine`
 - Window functions ⇄ index columns / fill down, given an ordering column
 - Schema awareness (from TMDL columns) to unlock `SELECT *` joins and unpivot
 - Column-level lineage and a fold linter

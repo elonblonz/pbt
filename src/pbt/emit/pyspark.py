@@ -127,7 +127,7 @@ def emit(q: ir.Query) -> str:
         src = names.get(step.input) if step.input else None
         op = step.op
         if isinstance(op, ir.SourceTable):
-            line = f"spark.table({'.'.join(p for p in (op.schema, op.table) if p)!r})"
+            line = f"spark.table({op.dotted!r})"
         elif isinstance(op, ir.SourceQuery):
             line = f"spark.table({op.name!r})  # Power Query query {op.name!r}: point this at its table"
         elif isinstance(op, ir.SourcePrelude):

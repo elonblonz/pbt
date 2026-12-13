@@ -99,10 +99,32 @@ class Op:
 
 @dataclass
 class SourceTable(Op):
-    """A table reached through the query's connection, e.g. dbo.Orders."""
+    """A table reached through the query's connection.
+
+    ``dbo.Orders`` on a SQL Server connection, or ``main.sales.orders`` on a
+    Databricks (Unity Catalog) connection, where ``catalog`` is set and
+    ``kind`` is the navigation kind ("Table" or "View").
+    """
 
     schema: str | None
     table: str
+    catalog: str | None = None
+    kind: str = "Table"
+
+    @property
+    def dotted(self) -> str:
+        return ".".join(p for p in (self.catalog, self.schema, self.table) if p)
+
+
+DATABRICKS_CONNECTORS = ("Databricks.Catalogs", "DatabricksMultiCloud.Catalogs")
+
+
+def is_databricks(connection: str | None) -> bool:
+    """True for a Unity Catalog connection such as Databricks.Catalogs("host", "path", [...])."""
+    if not connection:
+        return False
+    head = connection.split("(", 1)[0].strip()
+    return head in DATABRICKS_CONNECTORS
 
 
 @dataclass

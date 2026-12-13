@@ -125,6 +125,25 @@ def test_parse_error_becomes_flag():
     assert "couldn't parse" in q.flags[0].reason
 
 
+@pytest.mark.parametrize("src", [
+    'let\n    Source = Sql.Database("srv", "db")\nin\n    Source',          # nothing to translate
+    'let\n    Source = Sql.Database("srv", "db"),\n    N = Table.RowCount(Source)\nin\n    N',
+    "let Source = in Source",                                            # M pbt can't parse
+])
+def test_fully_untranslated_query_builds_back_unchanged(src):
+    q = m_to_ir(src)
+    assert q.status == "failed"
+    sql1 = emit_sql.emit(q)
+    m2 = emit_m.emit(sql_to_ir(sql1))
+    assert m2.strip() == src.strip()
+    assert emit_sql.emit(m_to_ir(m2)) == sql1
+
+
+def test_untranslated_placeholder_without_raw_m_is_explained():
+    with pytest.raises(ir.Unsupported, match="raw-m"):
+        sql_to_ir("SELECT NULL AS pbt_untranslated")
+
+
 def test_anti_join_roundtrip():
     src = '''let
     Source = Sql.Database("srv", "db"),

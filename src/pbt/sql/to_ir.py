@@ -14,11 +14,14 @@ import sqlglot
 from sqlglot import exp
 
 from .. import ir
+from ..emit.sql import UNTRANSLATED
 from ..ir import Unsupported
+from ..m.parser import MParseError
 
 _SOURCE_BLOCK = re.compile(r"/\*\s*pbt:source[ \t]+(?P<name>[^\n]+)\n(?P<body>.*?)\*/", re.S)
 _RAW_BLOCK = re.compile(r"/\*\s*pbt:raw-m(?:[ \t]+after[ \t]+(?P<after>[^\n]+))?\n(?P<body>.*?)\*/", re.S)
 _CONNECTION = re.compile(r"^--\s*pbt:connection\s+(?P<m>.+)$", re.M)
+_VIEW = re.compile(r"^--\s*pbt:view\s+(?P<name>.+?)\s*$", re.M)
 _QUERY_NAME = re.compile(r"^--\s*pbt: query (?P<q>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")", re.M)
 
 SQL_TYPES = {
@@ -69,13 +72,22 @@ class _Compiler:
         mt = _CONNECTION.search(sql)
         if mt:
             self.q.connection = mt.group("m").strip()
+        self.views = {mt.group("name") for mt in _VIEW.finditer(sql)}
         for mt in _SOURCE_BLOCK.finditer(sql):
             bindings, _ = _parse_let(_unindent(mt.group("body")))
             self.preludes[mt.group("name").strip()] = bindings
         raw = _RAW_BLOCK.search(sql)
         if raw:
-            bindings, body = _parse_let(_unindent(raw.group("body")))
-            self.q.tail = ir.RawTail(after=(raw.group("after") or "").strip(), bindings=bindings, body=body)
+            after = (raw.group("after") or "").strip()
+            text = _unindent(raw.group("body"))
+            try:
+                bindings, body = _parse_let(text)
+            except MParseError:
+                if after:
+                    raise
+                # The whole query is M pbt couldn't parse on import: keep it verbatim.
+                bindings, body = [], text
+            self.q.tail = ir.RawTail(after=after, bindings=bindings, body=body)
         sql = _SOURCE_BLOCK.sub("", sql)
         sql = _RAW_BLOCK.sub("", sql)
         return sql
@@ -107,6 +119,11 @@ class _Compiler:
         if len(statements) != 1:
             raise Unsupported(f"expected exactly one SELECT statement, found {len(statements)}")
         tree = statements[0]
+        if self._is_untranslated_placeholder(tree):
+            if not (self.q.tail and not self.q.tail.after):
+                raise Unsupported(f"SELECT NULL AS {UNTRANSLATED} needs the /* pbt:raw-m */ block "
+                                  "that pbt import wrote above it")
+            return self.q  # nothing translated: the raw M is the whole query
         if not isinstance(tree, exp.Select):
             raise Unsupported(f"{type(tree).__name__.upper()} queries are not supported yet (only SELECT)")
         with_ = tree.args.get("with") or tree.args.get("with_")
@@ -127,6 +144,14 @@ class _Compiler:
         self.q.output = out
         return self.q
 
+    @staticmethod
+    def _is_untranslated_placeholder(tree: exp.Expression) -> bool:
+        if not isinstance(tree, exp.Select) or tree.args.get("from") or tree.args.get("from_"):
+            return False
+        items = tree.expressions
+        return (len(items) == 1 and isinstance(items[0], exp.Alias)
+                and isinstance(items[0].this, exp.Null) and items[0].alias == UNTRANSLATED)
+
     # ------------------------------------------------------------ sources
     def source(self, node: exp.Expression) -> tuple[str, str]:
         """Resolve a FROM/JOIN item to (step name, alias)."""
@@ -135,20 +160,31 @@ class _Compiler:
             return step, node.alias or step
         if not isinstance(node, exp.Table):
             raise Unsupported(f"{node.sql(dialect='databricks')} is not a supported table source")
-        name, db = node.name, node.args.get("db")
+        name, db, catalog = node.name, node.args.get("db"), node.args.get("catalog")
         db = db.name if db is not None else None
+        catalog = catalog.name if catalog is not None else None
         alias = node.alias or name
-        if node.args.get("catalog") is not None:
-            raise Unsupported("three-part names (catalog.schema.table) need a Databricks connection; not supported yet")
+        databricks = ir.is_databricks(self.q.connection)
+        if catalog is not None and not databricks:
+            raise Unsupported(f"{catalog}.{db}.{name}: three-part names (catalog.schema.table) need a "
+                              "Databricks connection, e.g. -- pbt:connection Databricks.Catalogs(\"host\", "
+                              "\"http-path\", [Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null])")
+        if databricks and db is not None and catalog is None:
+            raise Unsupported(f"{db}.{name}: on a Databricks connection, name tables as catalog.schema.table")
         if db is None and name in self.ctes:
             return self.ctes[name], alias
-        key = (db, name)
+        key = (catalog, db, name)
         if key in self.sources:
             return self.sources[key], alias
         if db is None and name in self.preludes:
             step = name
             self.taken.add(step)
             self.q.steps.append(ir.Step(step, ir.SourcePrelude(self.preludes[name])))
+        elif catalog is not None:
+            table = ir.SourceTable(db, name, catalog=catalog)
+            if table.dotted in self.views:
+                table.kind = "View"
+            step = self.new_step(f"{name}_{table.kind}", table, None)
         elif db is not None:
             step = self.new_step(f"{db}_{name}", ir.SourceTable(db, name), None)
         else:
