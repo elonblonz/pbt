@@ -1,0 +1,67 @@
+# Backlog
+
+Built from the README roadmap. Each item should fit in one nightly session.
+Ordered by how much it helps a consultant using pbt on real Power BI projects.
+Lewis: reorder freely, and add notes under any item; the nightly session takes
+the top unchecked item and follows your notes.
+
+## Sources
+
+- [x] **Databricks Unity Catalog sources.** `Databricks.Catalogs(...)` with
+      `Name/Kind` navigation (Database → Schema → Table/View) becomes
+      `catalog.schema.table` in SQL, and three-part names compile back to the
+      same navigation steps (`main_Database`, `sales_Schema`, `orders_Table`).
+      Views keep `Kind="View"` via a `-- pbt:view` comment. Also covers
+      `DatabricksMultiCloud.Catalogs`.
+      *To check (Lewis):* the view step shape (`x_View = …{[Name="x",Kind="View"]}`)
+      is written from memory of the connector; worth confirming against a real
+      Desktop query that reads a UC view.
+- [ ] **`UNION ALL` ⇄ `Table.Combine`** for two or more inputs with the same
+      columns (`UNION ALL BY NAME` semantics; flag plain `UNION` / `DISTINCT`).
+- [ ] **Fabric Lakehouse / Warehouse sources** (`Lakehouse.Contents`,
+      `Sql.Database` against a Fabric SQL endpoint) as `schema.table`.
+
+## Schema awareness
+
+- [ ] **Read column lists and types from TMDL `column` definitions** into a
+      per-table schema object (no behaviour change yet; tested on the sample model).
+- [ ] **Expand `SELECT *` across joins** using the schema, so `l.*, r.*` and
+      `SELECT *` joins compile to an expand of the right-hand columns.
+- [ ] **`Table.ReorderColumns` ⇄ explicit column list** using the schema.
+- [ ] **`Table.Unpivot` (explicit columns) ⇄ Spark `UNPIVOT`.**
+- [ ] **`Table.UnpivotOtherColumns` ⇄ `UNPIVOT`** using the schema to work out
+      the "other" columns.
+
+## Window functions (given an ordering column)
+
+- [ ] **Index column after a sort ⇄ `ROW_NUMBER() OVER (ORDER BY …)`**
+      (`Table.AddIndexColumn` straight after `Table.Sort`).
+- [ ] **Fill down ⇄ `LAST_VALUE(col, true) OVER (ORDER BY …)`** when the
+      preceding step sorts by a column; fill up via `FIRST_VALUE … FOLLOWING`.
+- [ ] **Remove duplicates on selected columns ⇄ `ROW_NUMBER() … QUALIFY = 1`**
+      after an explicit sort.
+
+## Quality and linting
+
+- [ ] **Fold linter (`pbt lint`):** flag steps that typically break query
+      folding (Table.Buffer, index columns, custom functions, steps after a
+      native query) with the step name and a reason.
+- [ ] **Column-level lineage (`pbt lineage`):** for each output column, the
+      source table/column it comes from, as text or JSON.
+
+## PySpark → M
+
+- [ ] **Parse simple DataFrame chains:** `spark.table`, `filter/where`,
+      `select`, `withColumn`, `withColumnRenamed`, `drop`.
+- [ ] **PySpark `groupBy().agg()`, `join`, `orderBy`, `limit`, `distinct`.**
+
+## Fixed along the way
+
+- [x] A query pbt can't translate at all (status "failed") now builds back
+      unchanged. Before, `pbt build` stopped on `SELECT NULL AS pbt_untranslated`,
+      and M that failed to parse came back wrapped in a broken `let`.
+
+## Desktop integration
+
+- [ ] **External Tools button** (`.pbitool.json`) that runs `pbt import` on the
+      open model.
