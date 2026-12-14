@@ -114,6 +114,7 @@ v_customers_View = sales_Schema{[Name="v_customers",Kind="View"]}[Data],
 | Group by: Sum, Average, Min, Max, Count rows, Count distinct | `GROUP BY` + aggregates |
 | Merge queries + expand (inner, left, right, full, left anti) | `JOIN` |
 | Sort, Keep top rows, Remove duplicates | `ORDER BY`, `LIMIT`, `DISTINCT` |
+| Append queries (`Table.Combine`) | `UNION ALL` (`UNION` becomes append + remove duplicates) |
 | Text, number and date functions; `??`; `List.Contains` | `UPPER`, `SUBSTRING`, `ROUND`/`BROUND`, `COALESCE`, `IN`, … |
 
 Things pbt **flags** (with the reason) include fill down/up, index columns, pivot/unpivot, "All Rows" groupings, removing duplicates on selected columns, custom functions, parameters inside expressions, web/API calls and window functions.
@@ -124,6 +125,7 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 - **Rounding:** M's `Number.Round` rounds half to even, so it becomes `BROUND`. SQL `ROUND` becomes `Number.Round(…, RoundingMode.AwayFromZero)`.
 - **Case-insensitive text matching** (`Comparer.OrdinalIgnoreCase`) becomes `LOWER()` on both sides.
 - **`Text.Middle` is 0-based and `SUBSTRING` is 1-based;** pbt adjusts the index.
+- **Appending:** `Table.Combine` lines columns up by name and fills missing ones with null; SQL `UNION ALL` lines them up by position. pbt writes `UNION ALL` and adds a `-- pbt:warning` so you check that every input has the same columns in the same order. In hand-written SQL, branches that list their columns must use the same names in the same order (or write `UNION ALL BY NAME`), otherwise pbt refuses rather than build M that pairs the wrong columns. The PySpark view uses `unionByName(..., allowMissingColumns=True)`, which matches M exactly.
 
 ### Known differences
 
@@ -171,7 +173,6 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
 - PySpark → M (read PySpark DataFrame chains back in)
-- `UNION ALL` ⇄ `Table.Combine`
 - Window functions ⇄ index columns / fill down, given an ordering column
 - Schema awareness (from TMDL columns) to unlock `SELECT *` joins and unpivot
 - Column-level lineage and a fold linter

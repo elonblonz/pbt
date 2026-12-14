@@ -224,6 +224,18 @@ class Join(Op):
 
 
 @dataclass
+class Combine(Op):
+    """Append tables (M ``Table.Combine``, SQL ``UNION ALL``).
+
+    The step's ``input`` is the first table; ``others`` are the step names of
+    the rest, in order. M matches columns by name and fills missing ones with
+    null; plain SQL ``UNION ALL`` matches them by position.
+    """
+
+    others: list[str]
+
+
+@dataclass
 class Step:
     name: str
     op: Op

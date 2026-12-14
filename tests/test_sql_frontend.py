@@ -66,7 +66,7 @@ def test_missing_connection_is_explained():
 
 @pytest.mark.parametrize("sql, reason", [
     ("SELECT a, ROW_NUMBER() OVER (ORDER BY b) AS rn FROM t", "window"),
-    ("SELECT * FROM a UNION ALL SELECT * FROM b", "UNION"),
+    ("SELECT * FROM a EXCEPT SELECT * FROM b", "EXCEPT"),
     ("SELECT * FROM a JOIN b ON a.k = b.k", "doesn't know b's columns"),
     ("SELECT a FROM t WHERE a = NULL", "IS NULL"),
     ("SELECT a FROM t WHERE b IN (SELECT b FROM u)", "subquery"),

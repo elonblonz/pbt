@@ -42,7 +42,6 @@ UNSUPPORTED_REASONS = {
     "Table.ReorderColumns": "reordering needs the table's full column list, which pbt doesn't know",
     "Table.ExpandRecordColumn": "nested record columns have no flat SQL equivalent",
     "Table.ExpandListColumn": "nested list columns have no flat SQL equivalent",
-    "Table.Combine": "appending tables (UNION ALL BY NAME) is not supported yet",
     "Table.SplitColumn": "splitter functions are not supported yet",
     "Table.PromoteHeaders": "promoting headers depends on the first row's values",
     "Table.DemoteHeaders": "demoting headers depends on the column names as data",
@@ -65,8 +64,12 @@ TABLE_FUNCS = {
     "Table.SelectRows", "Table.SelectColumns", "Table.RemoveColumns", "Table.RenameColumns",
     "Table.TransformColumnTypes", "Table.TransformColumns", "Table.AddColumn", "Table.Group",
     "Table.Sort", "Table.FirstN", "Table.Distinct", "Table.Buffer", "Table.NestedJoin",
-    "Table.ReplaceValue",
+    "Table.ReplaceValue", "Table.Combine",
 }
+
+# Warning attached to every appended step: the two languages line columns up differently.
+COMBINE_WARNING = ("Table.Combine matches columns by name; SQL UNION ALL matches them by position, "
+                   "so every input must have the same columns in the same order")
 
 SCALAR_FUNCS = {
     "Text.Upper": "upper", "Text.Lower": "lower", "Text.Trim": "trim", "Text.Length": "length",
@@ -501,6 +504,19 @@ class _Converter:
             raise Unsupported("removing duplicates on selected columns keeps the first row of each group, "
                               "which depends on row order; SQL needs ROW_NUMBER() with an explicit ordering")
         self.add(b.name, ir.Distinct(), src)
+        return 1
+
+    def step_Combine(self, b, args, bindings, i):
+        if len(args) > 1:
+            raise Unsupported("Table.Combine with an explicit column list is not supported yet")
+        if not isinstance(args[0], m.ListExpr):
+            raise Unsupported("Table.Combine needs a literal list of tables, e.g. {#\"Step\", OtherQuery}")
+        items = args[0].items
+        if len(items) < 2:
+            raise Unsupported("Table.Combine of a single table; remove the step or add the other tables")
+        inputs = [self.table_input(t) for t in items]
+        self.add(b.name, ir.Combine(inputs[1:]), inputs[0])
+        self.q.warnings.append(f"{b.name}: {COMBINE_WARNING}")
         return 1
 
     def step_NestedJoin(self, b, args, bindings, i):

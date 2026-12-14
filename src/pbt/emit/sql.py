@@ -166,6 +166,9 @@ class _Emitter:
             return f"SELECT * FROM {src} LIMIT {op.count}"
         if isinstance(op, ir.Distinct):
             return f"SELECT DISTINCT * FROM {src}"
+        if isinstance(op, ir.Combine):
+            parts = [src] + [self.ref(o) for o in op.others]
+            return " UNION ALL ".join(f"SELECT * FROM {p}" for p in parts)
         if isinstance(op, ir.Join):
             kind = {"inner": "INNER JOIN", "left": "LEFT JOIN", "right": "RIGHT JOIN",
                     "full": "FULL OUTER JOIN", "left_anti": "LEFT ANTI JOIN"}.get(op.kind)

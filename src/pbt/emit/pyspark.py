@@ -165,6 +165,9 @@ def emit(q: ir.Query) -> str:
             line = f"{src}.limit({op.count})"
         elif isinstance(op, ir.Distinct):
             line = f"{src}.distinct()"
+        elif isinstance(op, ir.Combine):
+            # unionByName with allowMissingColumns matches Table.Combine exactly (by name, nulls for gaps).
+            line = src + "".join(f".unionByName({names[o]}, allowMissingColumns=True)" for o in op.others)
         elif isinstance(op, ir.Join):
             right = names[op.right]
             how = {"inner": "inner", "left": "left", "right": "right", "full": "full",

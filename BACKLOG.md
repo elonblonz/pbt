@@ -16,8 +16,16 @@ the top unchecked item and follows your notes.
       *To check (Lewis):* the view step shape (`x_View = …{[Name="x",Kind="View"]}`)
       is written from memory of the connector; worth confirming against a real
       Desktop query that reads a UC view.
-- [ ] **`UNION ALL` ⇄ `Table.Combine`** for two or more inputs with the same
-      columns (`UNION ALL BY NAME` semantics; flag plain `UNION` / `DISTINCT`).
+- [x] **`UNION ALL` ⇄ `Table.Combine`** for two or more inputs. M → SQL writes
+      positional `UNION ALL` plus a `pbt:warning` (M matches columns by name).
+      SQL → M accepts `UNION ALL`, `UNION ALL BY NAME`, and plain `UNION`
+      (as append + `Table.Distinct`, which is the same thing, rather than a flag);
+      positional branches with explicit but differently named columns are
+      refused. `EXCEPT` / `INTERSECT` are refused with a hint. PySpark view uses
+      `unionByName(allowMissingColumns=True)`.
+      *To decide (Lewis):* Databricks' docs don't list `UNION ALL BY NAME`, so pbt
+      emits positional `UNION ALL`. If your warehouses support `BY NAME`, emitting
+      it would remove the column-order caveat.
 - [ ] **Fabric Lakehouse / Warehouse sources** (`Lakehouse.Contents`,
       `Sql.Database` against a Fabric SQL endpoint) as `schema.table`.
 

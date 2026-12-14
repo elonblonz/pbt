@@ -99,7 +99,7 @@ def test_convert_command(project, tmp_path):
     r = run("convert", str(tmp_path / "q.sql"))
     assert r.exit_code == 0, r.output
     assert "Table.Group(Orders" in r.output
-    (tmp_path / "bad.sql").write_text("SELECT * FROM a UNION SELECT * FROM b")
+    (tmp_path / "bad.sql").write_text("SELECT * FROM a EXCEPT SELECT * FROM b")
     r = run("convert", str(tmp_path / "bad.sql"))
     assert r.exit_code == 1
 

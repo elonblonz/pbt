@@ -109,6 +109,8 @@ class _Compiler:
                 s.input = new
             if isinstance(s.op, ir.Join) and s.op.right == old:
                 s.op.right = new
+            if isinstance(s.op, ir.Combine):
+                s.op.others = [new if o == old else o for o in s.op.others]
         for d in (self.sources, self.ctes):
             for k, v in d.items():
                 if v == old:
@@ -124,7 +126,9 @@ class _Compiler:
                 raise Unsupported(f"SELECT NULL AS {UNTRANSLATED} needs the /* pbt:raw-m */ block "
                                   "that pbt import wrote above it")
             return self.q  # nothing translated: the raw M is the whole query
-        if not isinstance(tree, exp.Select):
+        if isinstance(tree, exp.SetOperation) and not isinstance(tree, exp.Union):
+            raise Unsupported(_SETOP_REASON.format(op=type(tree).__name__.upper()))
+        if not isinstance(tree, (exp.Select, exp.Union)):
             raise Unsupported(f"{type(tree).__name__.upper()} queries are not supported yet (only SELECT)")
         with_ = tree.args.get("with") or tree.args.get("with_")
         if with_ is not None:
@@ -198,6 +202,10 @@ class _Compiler:
     def compile_select(self, sel: exp.Expression, target: str | None) -> str:
         while isinstance(sel, (exp.Subquery, exp.Paren)):
             sel = sel.this
+        if isinstance(sel, exp.Union):
+            return self.compile_union(sel, target)
+        if isinstance(sel, exp.SetOperation):
+            raise Unsupported(_SETOP_REASON.format(op=type(sel).__name__.upper()))
         if not isinstance(sel, exp.Select):
             raise Unsupported(f"{type(sel).__name__.upper()} is not supported yet (only SELECT)")
         for key in ("windows", "qualify", "laterals", "pivots", "offset"):
@@ -233,23 +241,30 @@ class _Compiler:
                 raise Unsupported("DISTINCT ON is not supported")
             cur = self.new_step("Removed Duplicates", ir.Distinct(), cur)
 
-        order = sel.args.get("order")
+        cur = self.order_and_limit(sel, cur, lambda col: scope.name(col, out_names))
+        return self.finish(cur, target, first_new)
+
+    def order_and_limit(self, node: exp.Expression, cur: str, column_name) -> str:
+        order = node.args.get("order")
         if order is not None:
             keys = []
             for o in order.expressions:
                 col = o.this
                 if not isinstance(col, exp.Column):
                     raise Unsupported(f"ORDER BY {col.sql(dialect='databricks')}: only columns are supported")
-                keys.append((scope.name(col, out_names), bool(o.args.get("desc"))))
+                keys.append((column_name(col), bool(o.args.get("desc"))))
             cur = self.new_step("Sorted Rows", ir.Sort(keys), cur)
 
-        limit = sel.args.get("limit")
+        limit = node.args.get("limit")
         if limit is not None:
             n = limit.expression if limit.expression is not None else limit.this
             if not (isinstance(n, exp.Literal) and not n.is_string):
                 raise Unsupported("LIMIT must be a number")
             cur = self.new_step("Kept First Rows", ir.Limit(int(n.this)), cur)
+        return cur
 
+    def finish(self, cur: str, target: str | None, first_new: int) -> str:
+        """Give the last step a CTE's name, when this SELECT created it."""
         if target is not None:
             created = [s.name for s in self.q.steps[first_new:]]
             if cur in created and not isinstance(self.q.step(cur).op, ir.SourcePrelude):
@@ -258,6 +273,72 @@ class _Compiler:
                     self.rename_step(cur, target)
                 cur = target
         return cur
+
+    # ------------------------------------------------------------- unions
+    def compile_union(self, node: exp.Union, target: str | None) -> str:
+        """UNION ALL -> Table.Combine; UNION (DISTINCT) -> Table.Combine + Table.Distinct."""
+        if node.args.get("side") or node.args.get("kind") or node.args.get("on"):
+            raise Unsupported("this UNION variant (OUTER / CORRESPONDING / BY NAME ON) is not supported")
+        first_new = len(self.q.steps)
+        distinct = bool(node.args.get("distinct"))
+        by_name = bool(node.args.get("by_name"))
+        branches = self._union_branches(node, distinct, by_name)
+        if not by_name:
+            self._check_positional(branches)
+        inputs = [self.union_input(b) for b in branches]
+        cur = self.new_step("Appended Query", ir.Combine(inputs[1:]), inputs[0])
+        if distinct:
+            cur = self.new_step("Removed Duplicates", ir.Distinct(), cur)
+        cur = self.order_and_limit(node, cur, lambda col: col.name)
+        return self.finish(cur, target, first_new)
+
+    def _union_branches(self, node: exp.Expression, distinct: bool, by_name: bool) -> list[exp.Expression]:
+        """Flatten a chain of the same kind of UNION (a UNION ALL b UNION ALL c) into its branches."""
+        if (isinstance(node, exp.Union) and bool(node.args.get("distinct")) == distinct
+                and bool(node.args.get("by_name")) == by_name):
+            return self._union_branches(node.this, distinct, by_name) + \
+                self._union_branches(node.expression, distinct, by_name)
+        return [node]
+
+    def union_input(self, branch: exp.Expression) -> str:
+        """The step one UNION branch reads: `SELECT * FROM t` is just t."""
+        inner = branch
+        while isinstance(inner, (exp.Subquery, exp.Paren)):
+            inner = inner.this
+        if isinstance(inner, exp.Select) and len(inner.expressions) == 1 \
+                and isinstance(inner.expressions[0], exp.Star) and not _star_has_modifiers(inner.expressions[0]):
+            from_ = inner.args.get("from") or inner.args.get("from_")
+            others = {k: v for k, v in inner.args.items() if v and k not in ("expressions", "from", "from_")}
+            if from_ is not None and not others and isinstance(from_.this, exp.Table):
+                return self.source(from_.this)[0]
+        return self.compile_select(inner, None)
+
+    @staticmethod
+    def _check_positional(branches: list[exp.Expression]) -> None:
+        """Plain UNION ALL lines columns up by position, Table.Combine by name.
+
+        When every branch lists its columns, the names must match in order;
+        otherwise the M would put them in different columns.
+        """
+        lists = []
+        for b in branches:
+            while isinstance(b, (exp.Subquery, exp.Paren)):
+                b = b.this
+            if not isinstance(b, exp.Select):
+                return
+            names = []
+            for p in b.expressions:
+                inner = p.this if isinstance(p, exp.Alias) else p
+                if isinstance(inner, exp.Star) or (isinstance(inner, exp.Column) and isinstance(inner.this, exp.Star)):
+                    return  # pbt can't see the columns behind *
+                names.append(p.alias_or_name)
+            lists.append(names)
+        for names in lists[1:]:
+            if names != lists[0]:
+                raise Unsupported(
+                    f"UNION ALL pairs columns by position, but Power Query's Table.Combine pairs them by name, "
+                    f"and these branches name them differently ({', '.join(lists[0])} vs {', '.join(names)}); "
+                    "alias the columns so every branch uses the same names in the same order")
 
     def compile_join(self, sel: exp.Select, join: exp.Join, cur: str, scope: "_Scope") -> str:
         side = (join.side or "").upper()
@@ -630,6 +711,14 @@ class _Scope:
         if table and table in self.joined:
             raise Unsupported(f"{table}.{col.name} isn't available here")
         return col.name
+
+
+_SETOP_REASON = ("{op} is not supported yet; a LEFT ANTI JOIN (for EXCEPT) or an INNER JOIN "
+                 "(for INTERSECT) on the key columns often does the same job")
+
+
+def _star_has_modifiers(star: exp.Star) -> bool:
+    return any(star.args.get(k) for k in ("except", "except_", "replace", "replace_", "rename"))
 
 
 def _conjuncts(node: exp.Expression) -> list[exp.Expression]:

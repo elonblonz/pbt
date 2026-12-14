@@ -284,6 +284,9 @@ class _Emitter:
             self.bind(name, f"Table.FirstN({src}, {op.count})")
         elif isinstance(op, ir.Distinct):
             self.bind(name, f"Table.Distinct({src})")
+        elif isinstance(op, ir.Combine):
+            tables = m_list([src] + [m_ident(o) for o in op.others])
+            self.bind(name, f"Table.Combine({tables})")
         elif isinstance(op, ir.Join):
             merge = op.merge_step or ir.unique_name("Merged Queries", self.taken)
             self.taken.add(merge)
