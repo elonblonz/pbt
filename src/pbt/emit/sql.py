@@ -197,10 +197,12 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
             views.append(s.op.dotted)
     for v in views:
         out.append(f"-- pbt:view {v}")
+    for name, ref in (q.tail_names.items() if q.tail else ()):
+        out.append(f"-- pbt:step {m_ident(name)} = {ref}")
     for f in q.flags:
-        out.append(f"-- pbt:flag {f}")
+        out.append(f"-- pbt:flag {' '.join(str(f).split())}")
     for w in q.warnings:
-        out.append(f"-- pbt:warning {w}")
+        out.append(f"-- pbt:warning {' '.join(w.split())}")
 
     e = _Emitter(q)
     for step in q.steps:

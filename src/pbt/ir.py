@@ -7,6 +7,7 @@ any earlier step, another query, or a source table.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 # --------------------------------------------------------------------------- types
@@ -305,6 +306,9 @@ class Query:
     tail: RawTail | None = None
     flags: list[Flag] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # Names the raw tail uses that aren't plan steps, or that the SQL wouldn't keep:
+    # step name -> what it stands for (see "Step references" below).
+    tail_names: dict[str, str] = field(default_factory=dict)
 
     def step(self, name: str) -> Step:
         for s in self.steps:
@@ -322,6 +326,30 @@ class Query:
             return "full"
         translated = [s for s in self.steps if not isinstance(s.op, SOURCE_OPS)]
         return "partial" if translated else "failed"
+
+
+# ----------------------------------------------------------------- step references
+# What a name in Query.tail_names stands for, written as "<kind> <target>":
+#   connection 1         the connector call; 2, 3... the navigation steps after it
+#   catalog main         a Databricks catalog step
+#   schema main.sales    a schema step (Databricks, or "schema gold" in a lakehouse)
+#   table dbo.Orders     a source table
+#   query Customers      another query in the model
+#   merge Expanded x     the Table.NestedJoin step behind a join step
+#   step Filtered Rows   another name for a translated step (e.g. a dropped Table.Buffer)
+def dotted(*parts: str | None) -> str:
+    """Join name parts with dots, quoting any part that isn't a plain word."""
+    return ".".join(p if re.fullmatch(r"\w+", p) else "`" + p.replace("`", "``") + "`" for p in parts if p)
+
+
+def split_dotted(text: str) -> list[str]:
+    """The inverse of ``dotted``."""
+    return [p[1:-1].replace("``", "`") if p.startswith("`") else p
+            for p in re.findall(r"`(?:[^`]|``)*`|[^.`]+", text)]
+
+
+def table_ref(t: SourceTable) -> str:
+    return "table " + dotted(t.catalog, t.schema or DEFAULT_SCHEMA, t.table)
 
 
 class Unsupported(Exception):

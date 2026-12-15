@@ -74,6 +74,14 @@ the top unchecked item and follows your notes.
       unchanged. Before, `pbt build` stopped on `SELECT NULL AS pbt_untranslated`,
       and M that failed to parse came back wrapped in a broken `let`.
 
+- [x] Partly converted queries could build M that referred to steps that no
+      longer existed: a source step not named `dbo_X`, a table only the raw M
+      reads, or a dropped `Table.Buffer`. `pbt import` now records those names in
+      `-- pbt:step` lines. Queries imported before this fix need a re-import
+      (`pbt import --force`) to pick them up.
+- [x] Connections written over several lines, `{…}?[Data]?` navigation, and
+      navigation by `Item` without a `Schema` now survive the round trip.
+
 ## Desktop integration
 
 - [ ] **External Tools button** (`.pbitool.json`) that runs `pbt import` on the

@@ -24,6 +24,17 @@ def split_connection(connection: str) -> tuple[str, list[m.RecordExpr]]:
     return node.raw, keys
 
 
+def binding_names(bindings: list[str]) -> list[str]:
+    """The step names defined by raw ``name = expr`` texts."""
+    if not bindings:
+        return []
+    try:
+        tree = parse("let " + ",\n".join(bindings) + "\nin 0")
+    except MParseError:
+        return []
+    return [b.name for b in tree.bindings] if isinstance(tree, m.Let) else []
+
+
 def one_line(src: str) -> str:
     """The same M on a single line: line breaks between tokens go, comments too."""
     if "\n" not in src and "\r" not in src and "//" not in src:

@@ -10,6 +10,7 @@ raw M, so nothing is ever lost.
 from __future__ import annotations
 
 import datetime as dt
+import re
 from dataclasses import dataclass
 
 from .. import ir
@@ -120,6 +121,13 @@ def _mentions(node: object, names) -> bool:
     return False
 
 
+def _uses_name(raw: str, name: str) -> bool:
+    """True when raw M text contains this step name, bare or as #"name"."""
+    if '#"' + name.replace('"', '""') + '"' in raw:
+        return True
+    return re.search(rf"(?<![\w.\"]){re.escape(name)}(?![\w\"])", raw) is not None
+
+
 @dataclass(frozen=True)
 class _Nav:
     """How far navigation from the connection has got.
@@ -141,7 +149,7 @@ class _Converter:
         self.bindings: dict[str, m.Binding] = {}
         self.connection_step: str | None = None
         self.base_connection: str | None = None  # the connector call, before any container path
-        self.container: tuple[str, ...] | None = None  # the workspace/lakehouse/database the tables are in
+        self.container: tuple[str, ...] = ()  # the workspace/lakehouse/database the tables are in
         self.partial_nav: dict[str, _Nav] = {}
 
     # ------------------------------------------------------------- utilities
@@ -186,20 +194,21 @@ class _Converter:
         nav = self._nav_state(node)
         if nav is None:
             return None
+        n = min(len(nav.path), len(self.container))
+        if nav.path[:n] != self.container[:n]:
+            return None  # a second workspace, lakehouse or database; a query has one connection
+        if len(nav.path) > len(self.container):
+            self.container = nav.path
+            self.q.connection = self.base_connection + "".join(f"{{{key}}}[Data]" for key in nav.path)
         if nav.table is None:
             if step_name is None:
                 raise Unsupported("navigates to a catalog, schema or database rather than a table")
             self.partial_nav[step_name] = nav
             return step_name
-        if self.container not in (None, nav.path):
-            return None  # a second workspace, lakehouse or database; a query has one connection
         if ir.is_lakehouse(self.q.connection):
             others = [s.op for s in self.q.steps if isinstance(s.op, ir.SourceTable)]
             if any((t.schema is None) != (nav.table.schema is None) for t in others):
                 return None
-        if nav.path:
-            self.container = nav.path
-            self.q.connection = self.base_connection + "".join(f"{{{key}}}[Data]" for key in nav.path)
         if step_name is None:
             step_name = ir.unique_name(nav.table.default_step_name, {s.name for s in self.q.steps})
         self.add(step_name, nav.table)
@@ -210,6 +219,8 @@ class _Converter:
                 and isinstance(node.target, m.ItemAccess)
                 and isinstance(node.target.key, m.RecordExpr)):
             return None
+        if node.optional or node.target.optional:
+            return None  # {...}? and [Data]? return null when the table is missing; a plain table name can't
         base_node = node.target.target
         if isinstance(base_node, m.Ident):
             base_name = self.resolve(base_node.name)
@@ -260,9 +271,10 @@ class _Converter:
             return None  # Files, shortcuts to folders, ...
 
         # SQL Server style (Fabric warehouses too): one step straight from the database.
-        if "Item" not in fields or not set(fields) <= {"Schema", "Item"}:
+        # Without a schema, SQL would have a bare name, which means another query.
+        if set(fields) != {"Schema", "Item"}:
             return None
-        return _Nav(path=base.path, table=ir.SourceTable(fields.get("Schema"), fields["Item"]))
+        return _Nav(path=base.path, table=ir.SourceTable(fields["Schema"], fields["Item"]))
 
     # ------------------------------------------------------------- top level
     def convert(self, tree: m.Node) -> ir.Query:
@@ -296,8 +308,7 @@ class _Converter:
         return self.q
 
     def keep_tail(self, bindings: list[m.Binding], i: int, body: m.Node) -> None:
-        translated = [s.name for s in self.q.steps]
-        after = translated[-1] if translated else None
+        after = self._tail_start(bindings[i].expr if i < len(bindings) else body)
         if after is None:
             # Nothing translated: the whole query becomes the source prelude.
             raw = [b.raw for b in bindings[:i]]
@@ -305,6 +316,60 @@ class _Converter:
             return
         self.q.output = after
         self.q.tail = ir.RawTail(after=after, bindings=[b.raw for b in bindings[i:]], body=body.raw)
+        self.q.tail_names = self._tail_names("\n".join([*self.q.tail.bindings, body.raw]))
+
+    def _tail_start(self, node: m.Node) -> str | None:
+        """The translated step the raw tail continues from."""
+        if isinstance(node, m.Invoke) and node.args:
+            node = node.args[0]
+        if isinstance(node, m.Ident) and self.q.has_step(self.resolve(node.name)):
+            return self.resolve(node.name)
+        for wanted in (lambda s: not isinstance(s.op, ir.SOURCE_OPS), lambda s: True):
+            for s in reversed(self.q.steps):
+                if wanted(s):
+                    return s.name
+        return None
+
+    def _tail_names(self, raw: str) -> dict[str, str]:
+        """Names the raw tail uses that the SQL wouldn't otherwise carry.
+
+        Translated steps keep their names as CTEs, but connection, navigation and
+        table steps get default names, and dropped or merged steps get none.
+        """
+        refs: dict[str, str] = {}
+        if self.connection_step is not None:
+            refs[self.connection_step] = "connection 1"
+        for name, nav in self.partial_nav.items():
+            if nav.schema is not None:
+                refs[name] = "schema " + ir.dotted(nav.catalog, nav.schema)
+            elif nav.catalog is not None:
+                refs[name] = "catalog " + ir.dotted(nav.catalog)
+            else:
+                refs[name] = f"connection {len(nav.path) + 1}"
+        for s in self.q.steps:
+            if isinstance(s.op, ir.SourceTable):
+                refs[s.name] = ir.table_ref(s.op)
+            elif isinstance(s.op, ir.SourceQuery):
+                refs[s.name] = f"query {s.op.name}"
+            elif isinstance(s.op, ir.Join) and s.op.merge_step:
+                refs[s.op.merge_step] = f"merge {s.name}"
+        for name in self.aliases:
+            target = self.resolve(name)
+            refs[name] = refs.get(target, f"step {target}")
+
+        used = set()  # steps the SQL will mention anyway
+        for s in self.q.steps:
+            used.update([s.input, getattr(s.op, "right", None), *getattr(s.op, "others", [])])
+        used.add(self.q.output)
+        out = {}
+        for name, ref in refs.items():
+            if not _uses_name(raw, name) or ref == f"query {name}":
+                continue
+            if name in used and self.q.has_step(name) and isinstance(self.q.step(name).op, ir.SourceTable) \
+                    and name == self.q.step(name).op.default_step_name:
+                continue  # pbt build gives it this name without being told
+            out[name] = ref
+        return out
 
     def convert_prelude(self, bindings: list[m.Binding]) -> int:
         """Consume leading source steps; returns the index of the first transform."""
@@ -318,7 +383,7 @@ class _Converter:
         fname = _func_name(first.expr)
         # Sql.Database + navigation => connection + table
         if fname in STEP_DEFAULTS and not self._has_native_query(first.expr):
-            self.q.connection = self.base_connection = first.expr.raw
+            self.q.connection = self.base_connection = one_line(first.expr.raw)
             self.connection_step = first.name
             if n == 1:
                 return 1  # navigation will happen inside later steps
@@ -327,7 +392,7 @@ class _Converter:
             self.q.connection = None
             self.connection_step = None
             self.base_connection = None
-            self.container = None
+            self.container = ()
             self.partial_nav.clear()
             self.q.steps.clear()
         if n == 1 and isinstance(first.expr, m.Ident) and first.expr.name not in self.bindings:

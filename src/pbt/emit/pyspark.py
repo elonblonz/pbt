@@ -117,9 +117,9 @@ def emit(q: ir.Query) -> str:
     out = [f"# pbt: query {q.name!r}. Each variable is one Power Query step.",
            "from pyspark.sql import functions as F", ""]
     for f in q.flags:
-        out.append(f"# pbt:flag {f}")
+        out.append(f"# pbt:flag {' '.join(str(f).split())}")
     for w in q.warnings:
-        out.append(f"# pbt:warning {w}")
+        out.append(f"# pbt:warning {' '.join(w.split())}")
     if q.flags or q.warnings:
         out.append("")
     for step in q.steps:

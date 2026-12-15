@@ -16,12 +16,14 @@ from sqlglot import exp
 from .. import ir
 from ..emit.sql import UNTRANSLATED
 from ..ir import Unsupported
+from ..m.connection import binding_names
 from ..m.parser import MParseError
 
 _SOURCE_BLOCK = re.compile(r"/\*\s*pbt:source[ \t]+(?P<name>[^\n]+)\n(?P<body>.*?)\*/", re.S)
 _RAW_BLOCK = re.compile(r"/\*\s*pbt:raw-m(?:[ \t]+after[ \t]+(?P<after>[^\n]+))?\n(?P<body>.*?)\*/", re.S)
 _CONNECTION = re.compile(r"^--\s*pbt:connection\s+(?P<m>.+)$", re.M)
 _NO_SCHEMAS = re.compile(r"^--\s*pbt:lakehouse\s+no-schemas\s*$", re.M)
+_STEP = re.compile(r'^--\s*pbt:step\s+(?:#"(?P<quoted>(?:[^"]|"")*)"|(?P<bare>\S+))\s*=\s*(?P<ref>.+?)\s*$', re.M)
 _VIEW = re.compile(r"^--\s*pbt:view\s+(?P<name>.+?)\s*$", re.M)
 _QUERY_NAME = re.compile(r"^--\s*pbt: query (?P<q>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")", re.M)
 
@@ -63,6 +65,7 @@ class _Compiler:
         self.ctes: dict[str, str] = {}  # CTE name -> step name
         self.preludes: dict[str, list[str]] = {}
         self.sources: dict[tuple, str] = {}
+        self.tail_tables: dict[tuple, str] = {}  # (catalog, schema, table) -> the raw M's name for it
         self.sql = self.read_metadata(sql)
 
     # ---------------------------------------------------------- metadata
@@ -90,9 +93,34 @@ class _Compiler:
                 # The whole query is M pbt couldn't parse on import: keep it verbatim.
                 bindings, body = [], text
             self.q.tail = ir.RawTail(after=after, bindings=bindings, body=body)
+            self.read_tail_names(sql)
         sql = _SOURCE_BLOCK.sub("", sql)
         sql = _RAW_BLOCK.sub("", sql)
         return sql
+
+    def read_tail_names(self, sql: str) -> None:
+        """Names the raw M relies on: keep them free, and give its tables the names it uses."""
+        self.taken.update(binding_names(self.q.tail.bindings))
+        for mt in _STEP.finditer(sql):
+            name = mt.group("bare") or mt.group("quoted").replace('""', '"')
+            self.q.tail_names[name] = mt.group("ref")
+            self.taken.add(name)
+            kind, _, target = mt.group("ref").partition(" ")
+            if kind == "table":
+                parts = ir.split_dotted(target)
+                self.tail_tables.setdefault((None, *parts) if len(parts) == 2 else tuple(parts), name)
+
+    def add_tail_tables(self) -> None:
+        """Tables only the raw M reads aren't in the SQL, so add their steps here."""
+        for (catalog, db, name) in self.tail_tables:
+            if (catalog, db, name) not in self.sources:
+                self.source(exp.Table(this=exp.to_identifier(name), db=exp.to_identifier(db),
+                                      catalog=exp.to_identifier(catalog) if catalog else None))
+        for name, ref in self.q.tail_names.items():
+            kind, _, target = ref.partition(" ")
+            if kind in ("step", "merge") and not self.q.has_step(target):
+                raise Unsupported(f"the raw M below the SQL still uses '{name}', which comes from the step "
+                                  f"'{target}', but the SQL no longer has that step")
 
     # ------------------------------------------------------------- steps
     def new_step(self, base: str, op: ir.Op, input: str | None) -> str:
@@ -148,6 +176,8 @@ class _Compiler:
             self.rename_step(out, self.q.tail.after)
             out = self.q.tail.after
         self.q.output = out
+        if self.q.tail:
+            self.add_tail_tables()
         return self.q
 
     @staticmethod
@@ -190,20 +220,27 @@ class _Compiler:
             table = ir.SourceTable(db, name, catalog=catalog)
             if table.dotted in self.views:
                 table.kind = "View"
-            step = self.new_step(table.default_step_name, table, None)
+            step = self.new_table(key, table)
         elif db is not None:
             if self.no_schemas and db != ir.DEFAULT_SCHEMA:
                 raise Unsupported(f"{db}.{name}: the line '-- pbt:lakehouse no-schemas' says this lakehouse has no "
                                   f"schemas, so name its tables {ir.DEFAULT_SCHEMA}.<table>; delete the line if "
                                   "the lakehouse does have schemas")
             table = ir.SourceTable(None if self.no_schemas else db, name)
-            step = self.new_step(table.default_step_name, table, None)
+            step = self.new_table(key, table)
         else:
             step = name
             self.taken.add(step)
             self.q.steps.append(ir.Step(step, ir.SourceQuery(name)))
         self.sources[key] = step
         return step, alias
+
+    def new_table(self, key: tuple, table: ir.SourceTable) -> str:
+        name = self.tail_tables.get(key)
+        if name is None:
+            return self.new_step(table.default_step_name, table, None)
+        self.q.steps.append(ir.Step(name, table))  # already reserved in self.taken
+        return name
 
     # ------------------------------------------------------------ selects
     def compile_select(self, sel: exp.Expression, target: str | None) -> str:

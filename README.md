@@ -75,6 +75,8 @@ Table names resolve like this:
 | a name from a `/* pbt:source … */` block | the raw M source steps in that block (Excel, CSV, SharePoint, native queries…) |
 | a CTE name | that step |
 
+In partly converted queries you may see lines like `-- pbt:step Orders = table dbo.Orders`. They record names that the raw M after the SQL still uses, so `pbt build` can define them again. Keep them while that raw M is there.
+
 You can also write SQL from scratch: `SELECT … FROM … JOIN … WHERE … GROUP BY … HAVING … ORDER BY … LIMIT` compiles to the equivalent Power Query steps.
 
 ### Databricks (Unity Catalog)
