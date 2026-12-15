@@ -6,6 +6,9 @@ import datetime as dt
 import re
 
 from .. import ir
+from ..m import ast
+from ..m.connection import split_connection
+from ..m.parser import MParseError
 
 M_KEYWORDS = {
     "and", "as", "each", "else", "error", "false", "if", "in", "is", "let", "meta", "not",
@@ -173,7 +176,7 @@ class _Emitter:
         self.q = q
         self.lines: list[str] = []
         self.taken = {s.name for s in q.steps}
-        self.nav_steps: dict[tuple, str] = {}  # (catalog,) / (catalog, schema) -> navigation step
+        self.nav_steps: dict[tuple, str] = {}  # (catalog,) / (catalog, schema) / (None, schema) -> step
 
     def bind(self, name: str, text: str) -> None:
         self.lines.append(f"{m_ident(name)} = {text}")
@@ -191,7 +194,7 @@ class _Emitter:
             self._check_connection(q)
             conn_name = "Source" if "Source" not in self.taken else ir.unique_name("Source", self.taken)
             self.taken.add(conn_name)
-            self.bind(conn_name, q.connection)
+            conn_name = self._connect(conn_name, q.connection)
 
         for step in q.steps:
             self.step(step, conn_name)
@@ -207,6 +210,33 @@ class _Emitter:
         else:
             body = m_ident(output) if output else "null"
         return m_let(self.lines, body)
+
+    def _connect(self, name: str, connection: str) -> str:
+        """Write the connection steps; returns the step that tables are navigated from."""
+        levels = ir.container_levels(connection)
+        if not levels:
+            self.bind(name, connection)
+            return name
+        try:
+            call, keys = split_connection(connection)
+        except MParseError as exc:
+            raise ValueError(f"couldn't read the -- pbt:connection line: {exc}") from exc
+        if len(keys) != len(levels) or not all(
+                len(k.fields) == 1 and k.fields[0][0] in allowed for k, allowed in zip(keys, levels)):
+            path = "".join(f'{{[{allowed[0]} = "..."]}}[Data]' for allowed in levels)
+            raise ValueError(f"the {ir.connector(connection)} connection must say where the tables are; "
+                             f"use a line like: -- pbt:connection {call}{path}")
+        self.bind(name, call)
+        for i, key in enumerate(keys, 1):
+            value = key.fields[0][1]
+            # Power Query names a database step after the database, and Fabric steps Navigation 1, 2...
+            base = (value.value if key.fields[0][0] == "Name" and isinstance(value, ast.Literal)
+                    else f"Navigation {i}")
+            step = ir.unique_name(base, self.taken)
+            self.taken.add(step)
+            self.bind(step, f"{m_ident(name)}{{{key.raw}}}[Data]")
+            name = step
+        return name
 
     def _check_connection(self, q: ir.Query) -> None:
         databricks = ir.is_databricks(q.connection)
@@ -239,6 +269,19 @@ class _Emitter:
         parent = m_ident(self.nav_steps[sch_key])
         self.bind(name, f"{parent}{{[Name={m_text(op.table)},Kind={m_text(op.kind)}]}}[Data]")
 
+    def _lakehouse_nav(self, op: ir.SourceTable, name: str, conn_name: str) -> None:
+        """Lakehouse -> schema (when it has schemas) -> table, sharing schema steps within the query."""
+        parent = conn_name
+        if op.schema is not None:
+            key = (None, op.schema)
+            if key not in self.nav_steps:
+                sch_step = ir.unique_name(f"{op.schema}_Schema", self.taken)
+                self.taken.add(sch_step)
+                self.nav_steps[key] = sch_step
+                self.bind(sch_step, f'{m_ident(conn_name)}{{[Id = {m_text(op.schema)}, ItemKind = "Schema"]}}[Data]')
+            parent = self.nav_steps[key]
+        self.bind(name, f'{m_ident(parent)}{{[Id = {m_text(op.table)}, ItemKind = "Table"]}}[Data]')
+
     def step(self, step: ir.Step, conn_name: str | None) -> None:
         op = step.op
         src = m_ident(step.input) if step.input else None
@@ -247,9 +290,12 @@ class _Emitter:
             if op.catalog is not None:
                 self._databricks_nav(op, name, conn_name)
                 return
+            if ir.is_lakehouse(self.q.connection):
+                self._lakehouse_nav(op, name, conn_name)
+                return
             key = (f'[Schema={m_text(op.schema)},Item={m_text(op.table)}]' if op.schema
                    else f'[Item={m_text(op.table)}]')
-            self.bind(name, f"{conn_name}{{{key}}}[Data]")
+            self.bind(name, f"{m_ident(conn_name)}{{{key}}}[Data]")
         elif isinstance(op, ir.SourceQuery):
             if name != op.name:
                 self.bind(name, m_ident(op.name))

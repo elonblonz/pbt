@@ -21,6 +21,7 @@ from ..m.parser import MParseError
 _SOURCE_BLOCK = re.compile(r"/\*\s*pbt:source[ \t]+(?P<name>[^\n]+)\n(?P<body>.*?)\*/", re.S)
 _RAW_BLOCK = re.compile(r"/\*\s*pbt:raw-m(?:[ \t]+after[ \t]+(?P<after>[^\n]+))?\n(?P<body>.*?)\*/", re.S)
 _CONNECTION = re.compile(r"^--\s*pbt:connection\s+(?P<m>.+)$", re.M)
+_NO_SCHEMAS = re.compile(r"^--\s*pbt:lakehouse\s+no-schemas\s*$", re.M)
 _VIEW = re.compile(r"^--\s*pbt:view\s+(?P<name>.+?)\s*$", re.M)
 _QUERY_NAME = re.compile(r"^--\s*pbt: query (?P<q>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")", re.M)
 
@@ -72,6 +73,7 @@ class _Compiler:
         mt = _CONNECTION.search(sql)
         if mt:
             self.q.connection = mt.group("m").strip()
+        self.no_schemas = bool(_NO_SCHEMAS.search(sql)) and ir.is_lakehouse(self.q.connection)
         self.views = {mt.group("name") for mt in _VIEW.finditer(sql)}
         for mt in _SOURCE_BLOCK.finditer(sql):
             bindings, _ = _parse_let(_unindent(mt.group("body")))
@@ -188,9 +190,14 @@ class _Compiler:
             table = ir.SourceTable(db, name, catalog=catalog)
             if table.dotted in self.views:
                 table.kind = "View"
-            step = self.new_step(f"{name}_{table.kind}", table, None)
+            step = self.new_step(table.default_step_name, table, None)
         elif db is not None:
-            step = self.new_step(f"{db}_{name}", ir.SourceTable(db, name), None)
+            if self.no_schemas and db != ir.DEFAULT_SCHEMA:
+                raise Unsupported(f"{db}.{name}: the line '-- pbt:lakehouse no-schemas' says this lakehouse has no "
+                                  f"schemas, so name its tables {ir.DEFAULT_SCHEMA}.<table>; delete the line if "
+                                  "the lakehouse does have schemas")
+            table = ir.SourceTable(None if self.no_schemas else db, name)
+            step = self.new_step(table.default_step_name, table, None)
         else:
             step = name
             self.taken.add(step)

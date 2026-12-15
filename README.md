@@ -70,6 +70,7 @@ Table names resolve like this:
 |---|---|
 | `dbo.Orders` | `Source{[Schema="dbo",Item="Orders"]}[Data]` on the `-- pbt:connection` |
 | `main.sales.orders` (Databricks connection) | Unity Catalog navigation: `main_Database` → `sales_Schema` → `orders_Table` |
+| `gold.orders` (Fabric Lakehouse or Warehouse connection) | workspace → lakehouse or warehouse → `orders` |
 | `Customers` (bare name) | a reference to the **Customers** query in the model |
 | a name from a `/* pbt:source … */` block | the raw M source steps in that block (Excel, CSV, SharePoint, native queries…) |
 | a CTE name | that step |
@@ -101,6 +102,32 @@ v_customers_View = sales_Schema{[Name="v_customers",Kind="View"]}[Data],
 - Power BI looks up views with `Kind="View"`, so `pbt import` lists each view in a `-- pbt:view` line. If you add a view to hand-written SQL, add that line too, or pbt navigates to it as a table.
 - On a Databricks connection, name every table as `catalog.schema.table`. Three-part names on any other connection are rejected with an explanation.
 - Native queries (`Databricks.Query`, `Value.NativeQuery`) are kept as raw M source steps.
+
+### Microsoft Fabric (Lakehouse, Warehouse, SQL endpoint)
+
+Fabric's connectors navigate workspace → lakehouse or warehouse → table. pbt puts the workspace and lakehouse in the `-- pbt:connection` line, so the SQL only has `schema.table`:
+
+```sql
+-- pbt:connection Lakehouse.Contents([]){[workspaceId = "00000000-0000-0000-0000-000000000001"]}[Data]{[lakehouseId = "00000000-0000-0000-0000-000000000002"]}[Data]
+SELECT region, SUM(amount) AS revenue
+FROM gold.orders
+GROUP BY region
+```
+
+```text
+Source           = Lakehouse.Contents([]),
+#"Navigation 1"  = Source{[workspaceId = "00000000-0000-0000-0000-000000000001"]}[Data],
+#"Navigation 2"  = #"Navigation 1"{[lakehouseId = "00000000-0000-0000-0000-000000000002"]}[Data],
+gold_Schema      = #"Navigation 2"{[Id = "gold", ItemKind = "Schema"]}[Data],
+gold_orders      = gold_Schema{[Id = "orders", ItemKind = "Table"]}[Data],
+...
+```
+
+- **Lakehouse without schemas:** tables appear as `dbo.<table>`, the name its SQL analytics endpoint uses, and `pbt import` adds the line `-- pbt:lakehouse no-schemas`. Add that line yourself when you write SQL for such a lakehouse.
+- **Warehouse:** the same, with `Fabric.Warehouse([])` and `warehouseId`.
+- **SQL endpoint:** `Sql.Database("….datawarehouse.fabric.microsoft.com", "MyLakehouse")` works like any SQL Server. `Sql.Databases("server")` followed by picking a database works too, as `Sql.Databases("server"){[Name="MyLakehouse"]}[Data]`.
+- The IDs can be parameters (`{[workspaceId = WorkspaceId]}`), or names (`workspaceName`, `lakehouseName`). pbt keeps whatever is there.
+- A query that reads from two lakehouses, or from `Files`, keeps its source steps as raw M.
 
 ## What converts
 
@@ -148,6 +175,7 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 src/pbt/
   m/parser.py      hand-written M parser (keeps source text for every node)
   m/to_ir.py       M -> plan, with flags + raw-M tail
+  m/connection.py  split a connection into its navigation steps
   sql/to_ir.py     Spark SQL -> plan (via sqlglot)
   ir.py            the shared plan: named steps, expressions, flags
   emit/sql.py      plan -> Spark SQL (one CTE per step)

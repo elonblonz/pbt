@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from .. import ir
 from ..ir import Unsupported
 from . import ast as m
+from .connection import one_line
 from .parser import MParseError, parse
 
 # ------------------------------------------------------------------ type mapping
@@ -89,7 +90,7 @@ JOIN_KINDS = {
     "JoinKind.FullOuter": "full", "JoinKind.LeftAnti": "left_anti", "JoinKind.RightAnti": "right_anti",
 }
 
-STEP_DEFAULTS = {"Sql.Database", "Sql.Databases", *ir.DATABRICKS_CONNECTORS}
+STEP_DEFAULTS = {"Sql.Database", *ir.CONTAINER_LEVELS, *ir.DATABRICKS_CONNECTORS}
 
 # Connector / file-parsing namespaces whose steps form the query's source.
 SOURCE_NAMESPACES = {
@@ -108,12 +109,29 @@ def _func_name(node: m.Node) -> str | None:
     return None
 
 
-@dataclass(frozen=True)
-class _NavPartial:
-    """Navigation that has reached a Databricks catalog or schema, not yet a table."""
+def _mentions(node: object, names) -> bool:
+    """True when an expression refers to any of these names."""
+    if isinstance(node, m.Ident) and node.name in names:
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(_mentions(x, names) for x in node)
+    if isinstance(node, (m.Node, m.Binding)):
+        return any(_mentions(v, names) for v in vars(node).values())
+    return False
 
-    catalog: str | None
-    schema: str | None
+
+@dataclass(frozen=True)
+class _Nav:
+    """How far navigation from the connection has got.
+
+    ``path`` holds the workspace/lakehouse/database keys passed on the way (raw
+    M records); ``table`` is set once it reaches a table.
+    """
+
+    path: tuple[str, ...] = ()
+    catalog: str | None = None
+    schema: str | None = None
+    table: ir.SourceTable | None = None
 
 
 class _Converter:
@@ -122,7 +140,9 @@ class _Converter:
         self.aliases: dict[str, str] = {}
         self.bindings: dict[str, m.Binding] = {}
         self.connection_step: str | None = None
-        self.partial_nav: dict[str, _NavPartial] = {}
+        self.base_connection: str | None = None  # the connector call, before any container path
+        self.container: tuple[str, ...] | None = None  # the workspace/lakehouse/database the tables are in
+        self.partial_nav: dict[str, _Nav] = {}
 
     # ------------------------------------------------------------- utilities
     def resolve(self, name: str) -> str:
@@ -156,28 +176,36 @@ class _Converter:
         Databricks: ``Source{[Name="main",Kind="Database"]}[Data]``, then
         ``{[Name="sales",Kind="Schema"]}``, then ``{[Name="orders",Kind="Table"]}``,
         either as separate steps or chained in one expression.
+        Fabric: ``{[workspaceId=...]}`` then ``{[lakehouseId=...]}`` or
+        ``{[warehouseId=...]}``, then the table. ``Sql.Databases``: ``{[Name="db"]}``,
+        then the table. These leading steps become part of the connection.
 
-        Returns the step name of the source table. A step that only navigates to
-        a catalog or schema is remembered and also returns its own name.
+        Returns the step name of the source table. A step that only navigates part
+        of the way is remembered and also returns its own name.
         """
-        state = self._nav_state(node)
-        if state is None:
+        nav = self._nav_state(node)
+        if nav is None:
             return None
-        if isinstance(state, _NavPartial):
+        if nav.table is None:
             if step_name is None:
-                raise Unsupported("navigates to a catalog or schema rather than a table")
-            self.partial_nav[step_name] = state
+                raise Unsupported("navigates to a catalog, schema or database rather than a table")
+            self.partial_nav[step_name] = nav
             return step_name
+        if self.container not in (None, nav.path):
+            return None  # a second workspace, lakehouse or database; a query has one connection
+        if ir.is_lakehouse(self.q.connection):
+            others = [s.op for s in self.q.steps if isinstance(s.op, ir.SourceTable)]
+            if any((t.schema is None) != (nav.table.schema is None) for t in others):
+                return None
+        if nav.path:
+            self.container = nav.path
+            self.q.connection = self.base_connection + "".join(f"{{{key}}}[Data]" for key in nav.path)
         if step_name is None:
-            if state.catalog is not None:
-                base = f"{state.table}_{state.kind}"
-            else:
-                base = f"{state.schema}_{state.table}" if state.schema else state.table
-            step_name = ir.unique_name(base, {s.name for s in self.q.steps})
-        self.add(step_name, state)
+            step_name = ir.unique_name(nav.table.default_step_name, {s.name for s in self.q.steps})
+        self.add(step_name, nav.table)
         return step_name
 
-    def _nav_state(self, node: m.Node) -> "ir.SourceTable | _NavPartial | None":
+    def _nav_state(self, node: m.Node) -> _Nav | None:
         if not (isinstance(node, m.FieldAccess) and node.name == "Data"
                 and isinstance(node.target, m.ItemAccess)
                 and isinstance(node.target.key, m.RecordExpr)):
@@ -186,17 +214,26 @@ class _Converter:
         if isinstance(base_node, m.Ident):
             base_name = self.resolve(base_node.name)
             if base_name == self.connection_step:
-                base = _NavPartial(None, None)
+                base = _Nav()
             elif base_name in self.partial_nav:
                 base = self.partial_nav[base_name]
             else:
                 return None
         else:
             base = self._nav_state(base_node)
-            if not isinstance(base, _NavPartial):
+            if base is None or base.table is not None:
                 return None
+        key = node.target.key
+        levels = ir.container_levels(self.q.connection)
+        if len(base.path) < len(levels):
+            # Workspace, lakehouse, database...: kept as written, so parameters are fine here.
+            if len(key.fields) != 1 or key.fields[0][0] not in levels[len(base.path)]:
+                return None
+            if _mentions(key.fields[0][1], self.bindings):
+                return None
+            return _Nav(path=(*base.path, one_line(key.raw)))
         fields = {}
-        for k, v in node.target.key.fields:
+        for k, v in key.fields:
             if not (isinstance(v, m.Literal) and v.kind == "text"):
                 return None
             fields[k] = v.value
@@ -206,19 +243,26 @@ class _Converter:
                 return None
             kind, name = fields["Kind"], fields["Name"]
             if kind == "Database" and base.catalog is None and base.schema is None:
-                return _NavPartial(name, None)
+                return _Nav(catalog=name)
             if kind == "Schema" and base.catalog is not None and base.schema is None:
-                return _NavPartial(base.catalog, name)
+                return _Nav(catalog=base.catalog, schema=name)
             if kind in ("Table", "View") and base.catalog is not None and base.schema is not None:
-                return ir.SourceTable(base.schema, name, catalog=base.catalog, kind=kind)
+                return _Nav(table=ir.SourceTable(base.schema, name, catalog=base.catalog, kind=kind))
             return None
 
-        # SQL Server style: one step straight from the connection.
-        if base.catalog is not None or base.schema is not None:
-            return None
+        if ir.is_lakehouse(self.q.connection):
+            if set(fields) != {"Id", "ItemKind"}:
+                return None
+            if fields["ItemKind"] == "Schema" and base.schema is None:
+                return _Nav(path=base.path, schema=fields["Id"])
+            if fields["ItemKind"] == "Table":
+                return _Nav(path=base.path, table=ir.SourceTable(base.schema, fields["Id"]))
+            return None  # Files, shortcuts to folders, ...
+
+        # SQL Server style (Fabric warehouses too): one step straight from the database.
         if "Item" not in fields or not set(fields) <= {"Schema", "Item"}:
             return None
-        return ir.SourceTable(fields.get("Schema"), fields["Item"])
+        return _Nav(path=base.path, table=ir.SourceTable(fields.get("Schema"), fields["Item"]))
 
     # ------------------------------------------------------------- top level
     def convert(self, tree: m.Node) -> ir.Query:
@@ -274,7 +318,7 @@ class _Converter:
         fname = _func_name(first.expr)
         # Sql.Database + navigation => connection + table
         if fname in STEP_DEFAULTS and not self._has_native_query(first.expr):
-            self.q.connection = first.expr.raw
+            self.q.connection = self.base_connection = first.expr.raw
             self.connection_step = first.name
             if n == 1:
                 return 1  # navigation will happen inside later steps
@@ -282,6 +326,8 @@ class _Converter:
                 return n
             self.q.connection = None
             self.connection_step = None
+            self.base_connection = None
+            self.container = None
             self.partial_nav.clear()
             self.q.steps.clear()
         if n == 1 and isinstance(first.expr, m.Ident) and first.expr.name not in self.bindings:

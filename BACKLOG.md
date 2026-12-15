@@ -26,8 +26,13 @@ the top unchecked item and follows your notes.
       *To decide (Lewis):* Databricks' docs don't list `UNION ALL BY NAME`, so pbt
       emits positional `UNION ALL`. If your warehouses support `BY NAME`, emitting
       it would remove the column-order caveat.
-- [ ] **Fabric Lakehouse / Warehouse sources** (`Lakehouse.Contents`,
-      `Sql.Database` against a Fabric SQL endpoint) as `schema.table`.
+- [x] **Fabric Lakehouse / Warehouse sources** as `schema.table`:
+      `Lakehouse.Contents` (with and without schemas), `Fabric.Warehouse`,
+      `Sql.Database` against a Fabric SQL endpoint, and `Sql.Databases` with a
+      database step. The workspace/lakehouse steps live in `-- pbt:connection`.
+      Navigation shapes were checked against Microsoft's Dataflow Gen2 docs.
+      *To check (Lewis):* those docs show Dataflow Gen2 M; worth comparing with
+      one import query made by the Lakehouse connector in Power BI Desktop.
 
 ## Schema awareness
 

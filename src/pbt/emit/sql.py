@@ -122,7 +122,10 @@ class _Emitter:
     def body(self, step: ir.Step) -> str | None:
         op, src = step.op, (self.ref(step.input) if step.input else None)
         if isinstance(op, ir.SourceTable):
-            self.refs[step.name] = ".".join(ident(p) for p in (op.catalog, op.schema, op.table) if p)
+            schema = op.schema
+            if schema is None and ir.is_lakehouse(self.q.connection):
+                schema = ir.DEFAULT_SCHEMA  # where the lakehouse's SQL analytics endpoint shows it
+            self.refs[step.name] = ".".join(ident(p) for p in (op.catalog, schema, op.table) if p)
             return None
         if isinstance(op, ir.SourceQuery):
             self.refs[step.name] = ident(op.name)
@@ -185,6 +188,9 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
     out: list[str] = [f"-- pbt: query {q.name!r}. Each CTE is one Power Query step; `pbt build` compiles this back to M."]
     if q.connection:
         out.append(f"-- pbt:connection {q.connection}")
+    if ir.is_lakehouse(q.connection) and any(
+            isinstance(s.op, ir.SourceTable) and s.op.schema is None for s in q.steps):
+        out.append("-- pbt:lakehouse no-schemas")
     views = []
     for s in q.steps:
         if isinstance(s.op, ir.SourceTable) and s.op.kind == "View" and s.op.dotted not in views:

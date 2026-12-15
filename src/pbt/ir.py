@@ -101,9 +101,10 @@ class Op:
 class SourceTable(Op):
     """A table reached through the query's connection.
 
-    ``dbo.Orders`` on a SQL Server connection, or ``main.sales.orders`` on a
-    Databricks (Unity Catalog) connection, where ``catalog`` is set and
-    ``kind`` is the navigation kind ("Table" or "View").
+    ``dbo.Orders`` on a SQL Server or Fabric connection, or ``main.sales.orders``
+    on a Databricks (Unity Catalog) connection, where ``catalog`` is set and
+    ``kind`` is the navigation kind ("Table" or "View"). ``schema`` is None for
+    tables in a Fabric lakehouse that was created without schemas.
     """
 
     schema: str | None
@@ -116,15 +117,44 @@ class SourceTable(Op):
         return ".".join(p for p in (self.catalog, self.schema, self.table) if p)
 
 
+    @property
+    def default_step_name(self) -> str:
+        """What pbt calls the step that navigates to this table."""
+        if self.catalog is not None:
+            return f"{self.table}_{self.kind}"
+        return f"{self.schema or DEFAULT_SCHEMA}_{self.table}"
+
+
+# The schema a lakehouse without schemas shows its tables under in its SQL analytics endpoint.
+DEFAULT_SCHEMA = "dbo"
+
 DATABRICKS_CONNECTORS = ("Databricks.Catalogs", "DatabricksMultiCloud.Catalogs")
+
+# Connectors that need navigation steps before they reach a database: for each step, the keys it may use.
+CONTAINER_LEVELS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "Sql.Databases": (("Name",),),
+    "Lakehouse.Contents": (("workspaceId", "workspaceName"), ("lakehouseId", "lakehouseName")),
+    "Fabric.Warehouse": (("workspaceId", "workspaceName"), ("warehouseId", "warehouseName")),
+}
+
+
+def connector(connection: str | None) -> str | None:
+    """The function a connection calls, e.g. "Sql.Database"."""
+    return connection.split("(", 1)[0].strip() if connection else None
+
+
+def container_levels(connection: str | None) -> tuple[tuple[str, ...], ...]:
+    return CONTAINER_LEVELS.get(connector(connection) or "", ())
 
 
 def is_databricks(connection: str | None) -> bool:
     """True for a Unity Catalog connection such as Databricks.Catalogs("host", "path", [...])."""
-    if not connection:
-        return False
-    head = connection.split("(", 1)[0].strip()
-    return head in DATABRICKS_CONNECTORS
+    return connector(connection) in DATABRICKS_CONNECTORS
+
+
+def is_lakehouse(connection: str | None) -> bool:
+    """True for a connection made with Fabric's Lakehouse connector."""
+    return connector(connection) == "Lakehouse.Contents"
 
 
 @dataclass
