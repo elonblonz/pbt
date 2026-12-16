@@ -164,3 +164,16 @@ def test_added_column_type_is_kept():
     assert "CAST(A * 2 AS BIGINT) AS C" in sql1
     assert m2.count("Int64.Type") == 1 and '"C", each Int64.From([A] * 2), Int64.Type)' in m2
     assert sql1 == sql3
+
+
+def test_merged_columns_keep_their_order():
+    src = '''let
+    Source = Sql.Database("srv", "db"),
+    dbo_T = Source{[Schema="dbo",Item="T"]}[Data],
+    #"Merged Queries" = Table.NestedJoin(dbo_T, {"K"}, Other, {"K"}, "Other", JoinKind.LeftOuter),
+    #"Expanded Other" = Table.ExpandTableColumn(#"Merged Queries", "Other", {"A", "B", "C"}, {"Other.A", "B", "Other.C"})
+in
+    #"Expanded Other"'''
+    _, sql1, m2, sql3 = roundtrip(src)
+    assert '{"A", "B", "C"}, {"Other.A", "B", "Other.C"}' in m2
+    assert sql1 == sql3

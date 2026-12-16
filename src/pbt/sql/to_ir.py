@@ -15,6 +15,7 @@ import sqlglot
 from sqlglot import exp
 
 from .. import ir
+from ..columns import ColumnLookup, Columns, step_columns
 from ..emit.sql import UNTRANSLATED
 from ..ir import Unsupported
 from ..m.connection import binding_names
@@ -60,7 +61,8 @@ def _parse_let(text: str):
 
 
 class _Compiler:
-    def __init__(self, sql: str, name: str | None):
+    def __init__(self, sql: str, name: str | None, lookup: ColumnLookup | None = None):
+        self.lookup = lookup
         self.q = ir.Query(name=name or "Query")
         self.taken: set[str] = set()
         self.ctes: dict[str, str] = {}  # CTE name -> step name
@@ -263,10 +265,11 @@ class _Compiler:
             raise Unsupported("a SELECT without FROM is not supported")
         first_new = len(self.q.steps)
         cur, left_alias = self.source(from_.this)
-        scope = _Scope(left_alias)
+        scope = _Scope(left_alias, _stars(sel))
 
         for join in sel.args.get("joins") or []:
             cur = self.compile_join(sel, join, cur, scope)
+        scope.check_stars()
 
         where = sel.args.get("where")
         if where is not None:
@@ -458,59 +461,112 @@ class _Compiler:
                 lkeys.append(scope.name(a))
                 rkeys.append(b.name)
 
-        columns: list[tuple[str, str]] = []
-        if jkind != "left_anti":
-            # Columns pbt must expand: every ralias.col the query uses.
-            preferred: dict[str, str] = {}
-            for p in sel.expressions:
-                if isinstance(p, exp.Alias) and isinstance(p.this, exp.Column) and p.this.table == ralias:
-                    if isinstance(p.this.this, exp.Star):
-                        continue
-                    preferred.setdefault(p.this.name, p.alias)
-            for p in sel.expressions:
-                if isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star) and p.table == ralias):
-                    raise Unsupported(f"SELECT * across a join: pbt doesn't know {ralias}'s columns yet, so list the ones you need")
-            left_names = {c.name for c in sel.find_all(exp.Column) if c.table != ralias and not isinstance(c.this, exp.Star)}
-            seen = set()
-            for c in sel.find_all(exp.Column):
-                if c.table == ralias and not isinstance(c.this, exp.Star) and c.name not in seen:
-                    if _inside(c, join):
-                        continue
-                    seen.add(c.name)
-                    new = preferred.get(c.name, c.name)
-                    if new == c.name and new in left_names:
-                        new = f"{ralias}.{c.name}"
-                    columns.append((c.name, new))
-                    scope.map[(ralias, c.name)] = new
+        if jkind == "left_anti":
+            if scope.star_over(ralias, named=True):
+                raise Unsupported(f"{ralias}.* after a LEFT ANTI JOIN: the rows it keeps have no match in {ralias}")
+            columns: list[tuple[str, str]] = []
+        else:
+            before = step_columns(self.q, cur, self.lookup)
+            before.add(*lkeys, *(c.name for c in _columns_read(sel) if c.table == scope.left))
+            if jkind in ("inner", "left"):
+                scope.same_as.update({(ralias, r): l for l, r in zip(lkeys, rkeys)})
+            columns = self.star_join_columns(right, ralias, jkind, before, scope) if scope.star_over(ralias) else []
+            columns += self.named_join_columns(sel, join, ralias, before.names, scope)
         step = self.new_step(f"Expanded {right}" if columns else "Merged Queries",
                              ir.Join(right, lkeys, rkeys, jkind, columns), cur)
         scope.joined.add(ralias)
         return step
 
+    def star_join_columns(self, right: str, ralias: str, jkind: str, before: Columns,
+                          scope: "_Scope") -> list[tuple[str, str]]:
+        """The right-hand columns a * returns, as (column, name after the expand) pairs."""
+        known = step_columns(self.q, right, self.lookup)
+        if not known.complete:
+            raise Unsupported(
+                f"SELECT * across a join: pbt doesn't know {ralias}'s columns, so list the ones you need. "
+                "It can only see the columns of a CTE or query that lists them, or of a table loaded into the model")
+        excepted = scope.star_excepts(ralias, known.names, before.names)
+        missing = [c for c in excepted if c not in known.names]
+        if missing:
+            raise Unsupported(f"EXCEPT ({', '.join(missing)}): {ralias} has no such column")
+        left = scope.left
+        returned = {scope.returned_as(n) for n in before.names}
+        columns = []
+        for col in known.names:
+            if col in excepted:
+                continue
+            if col in returned:
+                if scope.key_returned_as(ralias, col) == col:
+                    continue  # ON l.k = r.k: both hold the same value, so one copy is enough
+                if jkind in ("right", "full"):
+                    raise Unsupported(
+                        f"SELECT * across a {jkind.upper()} JOIN would return two columns called {col}. If it's the "
+                        f"join key, write {left}.* EXCEPT ({col}), {ralias}.* EXCEPT ({col}), "
+                        f"COALESCE({left}.{col}, {ralias}.{col}) AS {col}")
+                raise Unsupported(
+                    f"SELECT * across a join would return two columns called {col}; leave {ralias}'s out with "
+                    f"* EXCEPT ({ralias}.{col}), or rename it: "
+                    f"* EXCEPT ({ralias}.{col}), {ralias}.{col} AS {ralias}_{col}")
+            name = f"{ralias}.{col}" if col in before.names else col
+            columns.append((col, name))
+            scope.map[(ralias, col)] = name
+            scope.expanded[name] = col
+        scope.star_columns[ralias] = [c for c, _ in columns]
+        unsure = [c for c, name in columns if c == name]
+        if unsure and not before.complete:
+            self.q.warnings.append(
+                f"SELECT * across the join to {ralias}: pbt can't see every column to the left of it. The refresh fails "
+                f"if one of these is there too: {', '.join(unsure)}. "
+                f"If so, leave it out with * EXCEPT ({ralias}.<column>)")
+        return columns
+
+    def named_join_columns(self, sel: exp.Select, join: exp.Join, ralias: str, before: list[str],
+                           scope: "_Scope") -> list[tuple[str, str]]:
+        """The right-hand columns the query names itself (ralias.col), as (column, name after the expand) pairs."""
+        returned: dict[str, list[str]] = {}
+        for p in sel.expressions:
+            column = p.this if isinstance(p, exp.Alias) else p
+            if isinstance(column, exp.Column) and column.table == ralias:
+                returned.setdefault(column.name, []).append(p.alias_or_name)
+        # A column returned once, under an alias, gets that name straight from the expand.
+        preferred = {c: names[0] for c, names in returned.items() if len(names) == 1}
+        read = _columns_read(sel)
+        left_names = {c.name for c in read if c.table != ralias} | set(before)
+        columns = []
+        for c in read:
+            if c.table != ralias or (ralias, c.name) in scope.map or _inside(c, join):
+                continue
+            new = preferred.get(c.name, c.name)
+            if new in (left_names if new == c.name else before) or new in scope.expanded:
+                new = f"{ralias}.{c.name}"
+            columns.append((c.name, new))
+            scope.map[(ralias, c.name)] = new
+            scope.expanded[new] = None
+            if (ralias, c.name) in scope.same_as:
+                scope.same_name[new] = scope.same_as[(ralias, c.name)]
+        return columns
+
     def compile_projection(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, "_Output"]:
-        star_excepts: list[str] | None = None
         items: list[tuple[str, exp.Expression]] = []
         for p in sel.expressions:
             inner = p.this if isinstance(p, exp.Alias) else p
-            if isinstance(inner, exp.Star) or (isinstance(inner, exp.Column) and isinstance(inner.this, exp.Star)):
-                if isinstance(inner, exp.Column) and inner.table in scope.joined:
-                    raise Unsupported("SELECT r.* across a join: list the right-hand columns you need")
-                star = inner if isinstance(inner, exp.Star) else inner.this
-                excepts = star.args.get("except") or star.args.get("except_") or []
-                star_excepts = [scope.name(c) for c in excepts]
-                if star.args.get("replace") or star.args.get("replace_"):
-                    raise Unsupported("SELECT * REPLACE is not supported")
+            star = _star(inner)
+            if star is None:
+                items.append((p.alias_or_name, inner))
                 continue
-            name = p.alias_or_name
-            items.append((name, inner))
-
-        if star_excepts is not None:
-            return self.compile_star(cur, star_excepts, items, scope)
+            if star.args.get("replace") or star.args.get("replace_"):
+                raise Unsupported("SELECT * REPLACE is not supported")
+            if not scope.star_left:  # only right-hand stars: list their columns like any others
+                items += [(c, exp.column(c, table=inner.table)) for c in scope.star_columns[inner.table]]
+        items = self.merge_key_items(items, scope)
+        if scope.star_left:
+            return self.compile_star(cur, items, scope)
 
         # What each item reads, to tell when an alias is also the name of an input column.
         reads = [{scope.name(c) for c in node.find_all(exp.Column)} for _, node in items]
         where = sel.args.get("where")
-        inputs = set().union(*reads, {scope.name(c) for c in where.find_all(exp.Column)} if where else ())
+        inputs = set().union(*reads, {scope.name(c) for c in where.find_all(exp.Column)} if where else (),
+                             step_columns(self.q, cur, self.lookup).names)
         casts, replaces, adds, selected, renames = [], [], [], [], []
         output = _Output(names=[name for name, _ in items])
         for i, (name, node) in enumerate(items):
@@ -551,21 +607,41 @@ class _Compiler:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
         return cur, output
 
-    def compile_star(self, cur: str, excepts: list[str], items, scope: "_Scope") -> tuple[str, "_Output"]:
-        output = _Output(names=None)
-        remaining = list(excepts)
-        casts, replaces, renames, adds = [], [], [], []
+    @staticmethod
+    def merge_key_items(items, scope: "_Scope"):
+        """SELECT l.k, r.* with ON l.k = r.k names k twice: keep the left one."""
+        out = []
         for name, node in items:
-            if isinstance(node, exp.Cast) and isinstance(node.this, exp.Column) \
-                    and scope.name(node.this) == name and name in remaining:
-                casts.append((name, _sql_type(node.args["to"])))
-                remaining.remove(name)
-                continue
+            twins = {scope.name(n) for other, n in items
+                     if other == name and n is not node and isinstance(n, exp.Column)}
+            if not (isinstance(node, exp.Column) and scope.same_as.get((node.table, node.name)) in twins):
+                out.append((name, node))
+        names = [name for name, _ in out]
+        for name in names:
+            if names.count(name) > 1:
+                raise Unsupported(f"the SELECT list returns two columns called {name}; rename or leave out one")
+        return out
+
+    def compile_star(self, cur: str, items, scope: "_Scope") -> tuple[str, "_Output"]:
+        output = _Output(names=None)
+        # Columns a * returns, as far as pbt knows, to catch an item that would repeat one.
+        returned = {scope.returned_as(n) for n in step_columns(self.q, cur, self.lookup).names}
+        items = self.star_items(items, returned, scope)
+        # Columns to drop at the end: the EXCEPT list, and joined columns that only WHERE, ON... needed.
+        remaining = scope.left_excepts() + [n for n, out in scope.expanded.items() if out is None]
+        casts, replaces, adds = [], [], []
+        renames = [(n, out) for n, out in scope.expanded.items() if out not in (None, n)]
+        output.moved.update(renames)
+        plain = [(name, scope.name(node)) for name, node in items if isinstance(node, exp.Column)]
+        remaining = [c for c in remaining if (c, c) not in plain]  # * EXCEPT (x), x
+        excepted = set(remaining)
+        reads = [{scope.name(c) for c in node.find_all(exp.Column)} for _, node in items]
+        for i, (name, node) in enumerate(items):
             if isinstance(node, exp.Column):
                 src = scope.name(node)
-                if src == name and src not in remaining:
+                if src == name:
                     continue  # already present via * (e.g. a joined column)
-                if src in remaining and src != name:
+                if src in remaining:
                     renames.append((src, name))
                     output.moved[src] = name
                     remaining.remove(src)
@@ -573,17 +649,18 @@ class _Compiler:
             else:
                 output.computed.add(name)
             e = self.expr(node, scope)
-            if name in remaining:
-                remaining.remove(name)
-                if _only_uses(e, name):
-                    replaces.append((name, e))
-                else:
-                    tmp = f"__pbt_{name}"
-                    adds.append((tmp, e))
-                    renames.append((tmp, name))
-                    remaining.append(name)
-            else:
+            if name not in excepted:
                 adds.append((name, e))
+            elif isinstance(e, ir.Cast) and e.operand == ir.Col(name) and all(src != name for _, src in plain):
+                # Retyped first, so other expressions in this SELECT that read the column get the new type.
+                remaining.remove(name)
+                casts.append((name, e.type))
+            elif _only_uses(e, name) and not any(name in r for j, r in enumerate(reads) if j != i):
+                remaining.remove(name)
+                replaces.append((name, e))
+            else:  # other items still need the original, so swap the new one in at the end
+                adds.append((f"__pbt_{name}", e))
+                renames.append((f"__pbt_{name}", name))
         if casts:
             cur = self.new_step("Changed Type", ir.ChangeTypes(casts), cur)
         if replaces:
@@ -597,6 +674,27 @@ class _Compiler:
         if renames:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
         return cur, output
+
+    @staticmethod
+    def star_items(items, returned: set[str | None], scope: "_Scope"):
+        """Settle which joined columns the items next to a * return, and drop items the * already covers."""
+        left = []
+        own_name = {name for name, node in items if isinstance(node, exp.Column) and scope.name(node) == name}
+        for name, node in items:
+            src = scope.name(node) if isinstance(node, exp.Column) else None
+            if src is not None and scope.returned_as(src) == name:
+                continue  # already present via *
+            if name in returned:
+                if src is not None and scope.key_returned_as(node.table, node.name) == name:
+                    continue  # SELECT l.*, r.k with ON l.k = r.k
+                raise Unsupported(f"the * already returns a column called {name}, so this would be a second one; "
+                                  f"rename it, or leave the other out with * EXCEPT ({name})")
+            if src in scope.expanded and scope.expanded[src] is None and (src == name or src not in own_name):
+                scope.expanded[src] = name
+                returned.add(name)
+                continue
+            left.append((name, node))
+        return left
 
     def compile_group(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, "_Output"]:
         group = sel.args.get("group")
@@ -759,7 +857,7 @@ class _Compiler:
         if isinstance(node, exp.Round):
             digits = node.args.get("decimals")
             return ir.Call("round", (self.expr(node.this, scope), self.expr(digits, scope) if digits else ir.Lit(0, "number")))
-        if isinstance(node, exp.TsOrDsAdd):
+        if isinstance(node, (exp.TsOrDsAdd, exp.DateAdd)):  # which one depends on the sqlglot version
             unit = node.args.get("unit")
             if unit is not None and unit.name.upper() not in ("DAY", ""):
                 raise Unsupported(f"date arithmetic in {unit.name} is not supported yet")
@@ -810,13 +908,23 @@ class _Compiler:
 
 
 class _Scope:
-    """Column name resolution for one SELECT (handles join aliases)."""
+    """Column name resolution for one SELECT (handles join aliases and stars)."""
 
-    def __init__(self, left_alias: str):
+    def __init__(self, left_alias: str, stars: "list[tuple[str, list[exp.Expression]]]"):
         self.left = left_alias
         self.map: dict[tuple[str, str], str] = {}
         self.joined: set[str] = set()
         self.aggregates: dict[str, str] = {}
+        self.stars = [(left_alias if alias.lower() == left_alias.lower() else alias, excepts)
+                      for alias, excepts in stars]  # alias "" for a bare *
+        self.star_left = any(alias in ("", left_alias) for alias, _ in self.stars)
+        self.star_columns: dict[str, list[str]] = {}  # join alias -> its columns that a * returns
+        # Joined column (as named in the plan) -> the name it's returned under, or None if it isn't.
+        self.expanded: dict[str, str | None] = {}
+        # (join alias, column) -> the column to its left that the join says is equal.
+        self.same_as: dict[tuple[str, str], str] = {}
+        self.same_name: dict[str, str] = {}  # the same, for expanded columns by their name in the plan
+        self.right_excepts: set[int] = set()  # EXCEPT entries that turned out to be a joined table's
 
     def name(self, col: exp.Column) -> str:
         table = col.table
@@ -825,6 +933,52 @@ class _Scope:
         if table and table in self.joined:
             raise Unsupported(f"{table}.{col.name} isn't available here")
         return col.name
+
+    def star_over(self, alias: str, named: bool = False) -> bool:
+        """True when a * returns this join's columns (``named``: only by alias.*)."""
+        return any(a == alias or (a == "" and not named) for a, _ in self.stars)
+
+    def star_excepts(self, alias: str, columns: list[str], left: list[str]) -> list[str]:
+        """The columns of one joined table that EXCEPT leaves out.
+
+        A bare ``* EXCEPT (x)`` means every x: this table's, and one to its left if it's known to be there.
+        """
+        out = []
+        for star, excepts in self.stars:
+            for c in excepts:
+                if star == alias or (star == "" and (c.table == alias or (not c.table and c.name in columns))):
+                    out.append(c.name)
+                    if c.table or star or c.name not in left:
+                        self.right_excepts.add(id(c))
+        return out
+
+    def left_excepts(self) -> list[str]:
+        """The columns EXCEPT leaves out that aren't a joined table's."""
+        names = [c.name for star, excepts in self.stars for c in excepts
+                 if star == self.left or (star == "" and c.table in ("", self.left) and id(c) not in self.right_excepts)]
+        return list(dict.fromkeys(names))
+
+    def returned_as(self, name: str | None) -> str | None:
+        """The name a * returns this plan column under, or None when it doesn't return it."""
+        if name in self.expanded:
+            return self.expanded[name]
+        if name is None or not self.star_left or name in self.left_excepts():
+            return None
+        return name
+
+    def key_returned_as(self, alias: str, column: str) -> str | None:
+        """The name a * returns a join key under, through the columns it's joined on (l.k = r.k)."""
+        key = self.same_as.get((alias, column))
+        while key is not None and self.returned_as(key) is None:
+            key = self.same_name.get(key)
+        return self.returned_as(key)
+
+    def check_stars(self) -> None:
+        known = ("", self.left, *self.joined)
+        for alias, excepts in self.stars:
+            for used in (alias, *(c.table for c in excepts)):
+                if used not in known:
+                    raise Unsupported(f"{used}.* or EXCEPT ({used}.…): there is no {used} in FROM or JOIN")
 
 
 @dataclass
@@ -851,6 +1005,32 @@ class _Output:
 
 _SETOP_REASON = ("{op} is not supported yet; a LEFT ANTI JOIN (for EXCEPT) or an INNER JOIN "
                  "(for INTERSECT) on the key columns often does the same job")
+
+
+def _star(node: exp.Expression) -> exp.Star | None:
+    """The * in ``*`` or ``alias.*``."""
+    if isinstance(node, exp.Star):
+        return node
+    return node.this if isinstance(node, exp.Column) and isinstance(node.this, exp.Star) else None
+
+
+def _stars(sel: exp.Select) -> list[tuple[str, list[exp.Expression]]]:
+    """Every * in the SELECT list: its alias ("" for a bare one) and its EXCEPT columns."""
+    out = []
+    for p in sel.expressions:
+        star = _star(p)
+        if star is not None:
+            excepts = star.args.get("except") or star.args.get("except_") or []
+            out.append(("" if star is p else p.table, list(excepts)))
+    return out
+
+
+def _columns_read(sel: exp.Select) -> list[exp.Column]:
+    """The columns a SELECT names, other than in an EXCEPT list: the SELECT list's first, in its order."""
+    listed = [c for p in sel.expressions for c in p.find_all(exp.Column)]
+    seen = {id(c) for c in listed}
+    return [c for c in listed + [c for c in sel.find_all(exp.Column) if id(c) not in seen]
+            if not isinstance(c.this, exp.Star) and c.find_ancestor(exp.Star) is None]
 
 
 def _star_has_modifiers(star: exp.Star) -> bool:
@@ -904,13 +1084,16 @@ def _only_uses(e: ir.Expr, col: str) -> bool:
     return cols <= {col}
 
 
-def sql_to_ir(sql: str, name: str | None = None) -> ir.Query:
+def sql_to_ir(sql: str, name: str | None = None, lookup: ColumnLookup | None = None) -> ir.Query:
     """Compile a Spark SQL script (with optional pbt comments) into a plan.
+
+    ``lookup`` gives the columns of other queries in the model, which SELECT *
+    across a join needs.
 
     Raises ``ir.Unsupported`` with a human-readable reason when part of the
     SQL has no Power Query equivalent.
     """
     try:
-        return _Compiler(sql, name).compile()
+        return _Compiler(sql, name, lookup).compile()
     except sqlglot.errors.ParseError as exc:
         raise Unsupported(f"couldn't parse the SQL: {exc}") from exc

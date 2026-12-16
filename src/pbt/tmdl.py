@@ -220,3 +220,8 @@ def query_name(block: MBlock, all_blocks: list[MBlock]) -> str:
         return block.name
     same_table = [b for b in all_blocks if b.kind == "partition" and b.table == block.table]
     return block.table if len(same_table) == 1 else f"{block.table}.{block.name}"
+
+
+def safe_filename(name: str) -> str:
+    """The name of a query's file in queries/, without its extension."""
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip() or "query"

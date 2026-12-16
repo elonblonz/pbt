@@ -8,18 +8,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import ir
+from .columns import ColumnLookup
 from .emit import m as emit_m
 from .emit import pyspark as emit_pyspark
 from .emit import sql as emit_sql
 from .m.to_ir import m_to_ir
+from .schema import ModelColumns
 from .sql.to_ir import sql_to_ir
-from .tmdl import MBlock, model_blocks, query_name, write_block
+from .tmdl import MBlock, model_blocks, query_name, safe_filename, write_block
 
-GENERATED = re.compile(r"^// pbt:generated from (?P<file>.+?) sha256:(?P<hash>[0-9a-f]{12})\s*$")
-
-
-def safe_filename(name: str) -> str:
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip() or "query"
+# sha256 is the hash of the .sql file, m the hash of the M below the line (absent in models built before pbt recorded it).
+GENERATED = re.compile(r"^// pbt:generated from (?P<file>.+?) sha256:(?P<hash>[0-9a-f]{12})"
+                       r"(?: m:(?P<m>[0-9a-f]{12}))?\s*$")
 
 
 def source_hash(text: str) -> str:
@@ -46,8 +46,9 @@ def convert_m(text: str, name: str, lang: str = "sql") -> tuple[str, ir.Query]:
     return out, q
 
 
-def compile_sql(text: str, name: str | None = None) -> str:
-    return emit_m.emit(sql_to_ir(text, name))
+def compile_sql(text: str, name: str | None = None, lookup: ColumnLookup | None = None) -> tuple[str, ir.Query]:
+    q = sql_to_ir(text, name, lookup)
+    return emit_m.emit(q), q
 
 
 def import_model(model: Path, out_dir: Path, lang: str = "sql", force: bool = False) -> list[Result]:
@@ -74,15 +75,16 @@ def _blocks_by_file(blocks: list[MBlock]) -> dict[str, MBlock]:
     return {safe_filename(query_name(b, blocks)): b for b in blocks}
 
 
-def expected_m(sql_path: Path, rel: str, name: str) -> str:
+def expected_m(sql_path: Path, rel: str, name: str, lookup: ColumnLookup) -> tuple[str, ir.Query]:
     text = sql_path.read_text(encoding="utf-8")
-    m_text = compile_sql(text, name)
-    return f"// pbt:generated from {rel} sha256:{source_hash(text)}\n{m_text}"
+    m_text, q = compile_sql(text, name, lookup)
+    return f"// pbt:generated from {rel} sha256:{source_hash(text)} m:{_m_hash(m_text)}\n{m_text}", q
 
 
 def build_model(model: Path, queries: Path) -> list[Result]:
     blocks = model_blocks(model)
     by_file = _blocks_by_file(blocks)
+    lookup = ModelColumns(model, queries)
     results = []
     for path in sorted(queries.glob("*.sql")):
         block = by_file.get(path.stem)
@@ -91,7 +93,7 @@ def build_model(model: Path, queries: Path) -> list[Result]:
             continue
         name = query_name(block, blocks)
         try:
-            new = expected_m(path, _rel(path), name)
+            new, q = expected_m(path, _rel(path), name, lookup)
         except (ir.Unsupported, ValueError) as exc:
             results.append(Result(name, "error", [getattr(exc, "reason", str(exc))]))
             continue
@@ -99,12 +101,13 @@ def build_model(model: Path, queries: Path) -> list[Result]:
             results.append(Result(name, "ok", ["unchanged"]))
             continue
         write_block(block, new)
-        results.append(Result(name, "written"))
+        results.append(Result(name, "written", [f"warning: {w}" for w in q.warnings]))
     return results
 
 
 def check_model(model: Path, queries: Path) -> list[Result]:
     blocks = model_blocks(model)
+    lookup = ModelColumns(model, queries)
     results = []
     for b in blocks:
         first = b.text.splitlines()[0] if b.text else ""
@@ -121,20 +124,29 @@ def check_model(model: Path, queries: Path) -> list[Result]:
             results.append(Result(name, "stale", [f"{src.name} changed since the last build; run pbt build"]))
             continue
         try:
-            expected = expected_m(src, mt.group("file"), name)
+            expected, _ = expected_m(src, mt.group("file"), name, lookup)
         except (ir.Unsupported, ValueError) as exc:
             results.append(Result(name, "error", [getattr(exc, "reason", str(exc))]))
             continue
-        if _normalise(expected) != _normalise(b.text):
-            results.append(Result(name, "edited", ["the generated M was edited by hand; move the change into "
-                                                   f"{src.name} or re-import"]))
-        else:
+        body = strip_generated_header(b.text)
+        if _normalise(strip_generated_header(expected)) == _normalise(body):
             results.append(Result(name, "ok"))
+        elif mt.group("m") == _m_hash(body):
+            results.append(Result(name, "stale", ["pbt would now write different M: the columns of a joined query "
+                                                  "changed, or pbt was updated; run pbt build"]))
+        else:
+            why = ("the generated M was edited by hand" if mt.group("m")
+                   else "the M was edited by hand, or built by an older pbt (then run pbt build)")
+            results.append(Result(name, "edited", [f"{why}; move any hand edit into {src.name} or re-import"]))
     return results
 
 
 def _normalise(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.strip().splitlines())
+
+
+def _m_hash(m_text: str) -> str:
+    return source_hash(_normalise(m_text))
 
 
 def _rel(path: Path) -> str:

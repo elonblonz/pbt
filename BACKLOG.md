@@ -39,8 +39,17 @@ the top unchecked item and follows your notes.
 - [x] **Read column lists and types from TMDL `column` definitions** into a
       per-table schema object (`pbt.schema.read_schema`). Uses the Power Query
       name (`sourceColumn`), and leaves out DAX columns and calculated tables.
-- [ ] **Expand `SELECT *` across joins** using the schema, so `l.*, r.*` and
-      `SELECT *` joins compile to an expand of the right-hand columns.
+- [x] **Expand `SELECT *` across joins** using the schema, so `l.*, r.*` and
+      `SELECT *` joins compile to an expand of the right-hand columns. Columns
+      come from the joined query's steps, then from TMDL. Same-named join keys
+      are returned once; other same-named columns are refused with the `EXCEPT`
+      to write. `pbt check` reports a query as stale when those columns change.
+- [ ] **Unqualified columns from a joined table.** `SELECT Region, Tier FROM Orders o
+      JOIN Customers c …` should find `Tier` in Customers using the schema. Today
+      only `c.Tier` is expanded, so the M asks for a column that isn't there.
+- [ ] **Name clashes pbt can't see.** `SELECT o.Region, c.Name FROM dbo.Orders o JOIN …`
+      fails to refresh if `dbo.Orders` also has a `Name`. Warn, or expand under a
+      temporary name.
 - [ ] **`Table.ReorderColumns` ⇄ explicit column list** using the schema.
 - [ ] **`Table.Unpivot` (explicit columns) ⇄ Spark `UNPIVOT`.**
 - [ ] **`Table.UnpivotOtherColumns` ⇄ `UNPIVOT`** using the schema to work out
@@ -82,6 +91,19 @@ the top unchecked item and follows your notes.
       (`pbt import --force`) to pick them up.
 - [x] Connections written over several lines, `{…}?[Data]?` navigation, and
       navigation by `Item` without a `Schema` now survive the round trip.
+
+- [x] Hand-written SQL that built M which failed to refresh: `TRIM(Name) AS Name`
+      added a second `Name`; `ORDER BY` used a column that had been renamed or not
+      selected; a column selected twice; `SELECT o.*` returned joined columns that
+      only `WHERE` needed. Two output columns with the same name are now refused.
+- [x] `RIGHT`/`FULL JOIN … USING` silently lost the key of unmatched right-hand
+      rows. Now refused, with the `COALESCE` form to write instead.
+- [x] The lowest supported `sqlglot` is 26.33 (`>=25` was declared but never worked).
+- *To decide (Lewis):* in `SELECT * EXCEPT (Amount), CAST(Amount AS BIGINT) AS Amount,
+  Amount * 2 AS Doubled`, pbt converts `Amount` first, so `Doubled` uses the
+  converted value; SQL uses the original. `test_select_star_except_and_casts`
+  expects today's behaviour, so it was left alone and listed under Known
+  differences. Matching SQL means changing that test.
 
 ## Desktop integration
 

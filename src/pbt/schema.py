@@ -2,7 +2,7 @@
 
 ``read_schema`` reads the ``column`` definitions Power BI keeps in TMDL: the
 names and types each table had the last time it was refreshed or edited in
-Desktop.
+Desktop. ``ModelColumns`` combines them with what each query itself says.
 """
 
 from __future__ import annotations
@@ -10,7 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .tmdl import ColumnDef, find_definition, read_blocks, read_columns
+from . import ir
+from .columns import query_columns
+from .m.to_ir import m_to_ir
+from .sql.to_ir import sql_to_ir
+from .tmdl import ColumnDef, find_definition, model_blocks, query_name, read_blocks, read_columns, safe_filename
 
 # TMDL data types (in lower case) -> pbt's canonical types. Anything else (binary, variant) has no equivalent.
 TMDL_TYPES = {
@@ -60,3 +64,39 @@ def read_schema(model: Path) -> dict[str, TableSchema]:
         if loaded:
             schema[table] = TableSchema(table, loaded)
     return schema
+
+
+class ModelColumns:
+    """Looks up the columns a query in the model returns, by query name.
+
+    Call it with a name; it returns None for a query it can't work out. The
+    query's own steps come first (from its .sql file in ``queries`` when there
+    is one, otherwise from its M), so an edit counts before the next refresh.
+    The TMDL columns fill in what the steps don't show, such as ``SELECT *``
+    from a database table.
+    """
+
+    def __init__(self, model: Path, queries: Path | None = None):
+        blocks = model_blocks(model)
+        self.m = {query_name(b, blocks): b.text for b in blocks}
+        self.schema = read_schema(model)
+        self.sql = {p.stem: p for p in queries.glob("*.sql")} if queries else {}
+        self.known: dict[str, list[str] | None] = {}
+
+    def __call__(self, name: str) -> list[str] | None:
+        if name not in self.m:
+            return None
+        if name not in self.known:
+            self.known[name] = None  # a query that (wrongly) refers back to itself
+            table = self.schema.get(name)
+            self.known[name] = query_columns(self._plan(name), self, table.names if table else None)
+        return self.known[name]
+
+    def _plan(self, name: str) -> ir.Query:
+        path = self.sql.get(safe_filename(name))
+        if path is not None:
+            try:
+                return sql_to_ir(path.read_text(encoding="utf-8"), name, self)
+            except (ir.Unsupported, ValueError):
+                pass  # pbt build reports it and leaves the M as it was
+        return m_to_ir(self.m[name], name)

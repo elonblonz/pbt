@@ -11,7 +11,7 @@ existing M in .tmdl ──pbt import──▶ queries/*.sql ──you edit──
 
 - **Every Power Query step becomes one CTE** named after the step, so the SQL reads like the Applied Steps pane, and step names survive the round trip.
 - **Untranslatable steps are flagged with a reason**, for example *"Table.FillDown: fill down depends on row order; SQL needs an explicit ordering column"*. pbt converts everything up to that step and keeps the rest as raw M, attached after the SQL.
-- **The generated M is a build output.** `pbt check` fails CI if someone hand-edits it in Desktop, or edits the SQL without rebuilding.
+- **The generated M is a build output.** `pbt check` fails CI if someone hand-edits it in Desktop, edits the SQL without rebuilding, or changes the columns of a query that a `SELECT *` join uses.
 
 ## Install
 
@@ -38,6 +38,7 @@ pbt check MyReport.SemanticModel
 pbt convert query.m              # M   -> SQL (flags go to stderr)
 pbt convert query.m --to pyspark # M   -> PySpark
 pbt convert query.sql            # SQL -> M
+pbt convert query.sql --model MyReport.SemanticModel   # look up other queries' columns, for SELECT * joins
 ```
 
 Example `import` output:
@@ -78,6 +79,27 @@ Table names resolve like this:
 In partly converted queries you may see lines like `-- pbt:step Orders = table dbo.Orders`. They record names that the raw M after the SQL still uses, so `pbt build` can define them again. Keep them while that raw M is there.
 
 You can also write SQL from scratch: `SELECT … FROM … JOIN … WHERE … GROUP BY … HAVING … ORDER BY … LIMIT` compiles to the equivalent Power Query steps.
+
+### `SELECT *` across joins
+
+Power Query has to name every column it expands from a merge, so pbt looks up the right-hand table's columns and lists them for you:
+
+```sql
+-- pbt:connection Sql.Database("srv", "db")
+SELECT *
+FROM dbo.Orders o
+LEFT JOIN Customers c ON o.CustomerID = c.CustomerID
+```
+
+```text
+#"Expanded Customers" = Table.ExpandTableColumn(#"Merged Queries", "Customers", {"Name", "Tier"}, {"Name", "Tier"})
+```
+
+- **Where the columns come from:** the steps of the joined query or CTE if they list them, otherwise the `column` definitions Power BI keeps in the TMDL file (as of the last refresh). pbt can't see the columns of a database table you join directly, such as `dbo.Customers`: list those, or join to a query that's in the model.
+- **Join keys:** with `ON o.CustomerID = c.CustomerID`, an inner or left join returns one `CustomerID`, the left one. Right and full joins need `COALESCE` written out, and pbt shows you how.
+- **Other columns with the same name** on both sides are refused, because Power Query can't hold two. Use `* EXCEPT (c.Name)`, or `* EXCEPT (c.Name), c.Name AS CustomerName`.
+- If pbt can't see the left table's columns (here `dbo.Orders`), `pbt build` prints a warning listing the names to check.
+- `o.*`, `c.*` and `c.* EXCEPT (…)` work too. When the joined query's columns change, `pbt check` reports the query as stale until you run `pbt build` again.
 
 ### Databricks (Unity Catalog)
 
@@ -160,7 +182,8 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 
 - In SQL, renamed or retyped columns move to the end of the column list. In M they stay in place. This doesn't affect the model.
 - An `ORDER BY` in a CTE isn't guaranteed to carry through later CTEs in Spark. In M, sort order is preserved.
-- pbt doesn't know your schemas yet, so `SELECT *` across a join, column reordering and unpivot-other-columns need explicit column lists.
+- `SELECT * EXCEPT (Amount), CAST(Amount AS BIGINT) AS Amount, Amount * 2 AS Doubled` changes the type first, so `Doubled` uses the converted `Amount`. SQL would use the original.
+- Column reordering and unpivot-other-columns don't use the model's column lists yet, so they stay as raw M.
 
 ## Azure DevOps
 
@@ -180,10 +203,12 @@ src/pbt/
   m/connection.py  split a connection into its navigation steps
   sql/to_ir.py     Spark SQL -> plan (via sqlglot)
   ir.py            the shared plan: named steps, expressions, flags
+  columns.py       which columns each step of a plan returns
+  schema.py        column names and types from TMDL, and lookup by query name
   emit/sql.py      plan -> Spark SQL (one CTE per step)
   emit/m.py        plan -> M
   emit/pyspark.py  plan -> PySpark (output only for now)
-  tmdl.py          find/replace M in TMDL partitions and expressions
+  tmdl.py          find/replace M in TMDL partitions and expressions, read column definitions
   project.py       import / build / check
 ```
 
@@ -204,6 +229,6 @@ The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
 - PySpark → M (read PySpark DataFrame chains back in)
 - Window functions ⇄ index columns / fill down, given an ordering column
-- Schema awareness (from TMDL columns) to unlock `SELECT *` joins and unpivot
+- Use the TMDL column lists for column reordering and unpivot
 - Column-level lineage and a fold linter
 - External Tools button for Power BI Desktop
