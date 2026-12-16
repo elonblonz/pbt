@@ -9,6 +9,7 @@ DISTINCT -> ORDER BY -> LIMIT.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 
 import sqlglot
 from sqlglot import exp
@@ -273,31 +274,68 @@ class _Compiler:
 
         group = sel.args.get("group")
         has_agg = any(p.find(exp.AggFunc) for p in sel.expressions)
-        if group is not None or has_agg:
-            cur, out_names = self.compile_group(sel, cur, scope)
+        grouped = group is not None or has_agg
+        projected_from, first_projection = cur, len(self.q.steps)
+        if grouped:
+            cur, output = self.compile_group(sel, cur, scope)
         else:
             if sel.args.get("having"):
                 raise Unsupported("HAVING without GROUP BY")
-            cur, out_names = self.compile_projection(sel, cur, scope)
+            cur, output = self.compile_projection(sel, cur, scope)
+
+        order = sel.args.get("order")
+        if order is not None:
+            unselected = [c for c in (o.this for o in order.expressions)
+                          if isinstance(c, exp.Column) and output.find(c, scope) is None]
+            if unselected:
+                if grouped or sel.args.get("distinct"):
+                    raise Unsupported(f"ORDER BY {unselected[0].sql(dialect='databricks')}: "
+                                      "the column isn't in the SELECT list, so add it there")
+                # SQL may sort by a column it doesn't return; in M, sort before that column goes.
+                self.sort_before(first_projection, projected_from, sel, order, scope)
+                order = None
 
         if sel.args.get("distinct"):
             if sel.args["distinct"].args.get("on"):
                 raise Unsupported("DISTINCT ON is not supported")
             cur = self.new_step("Removed Duplicates", ir.Distinct(), cur)
 
-        cur = self.order_and_limit(sel, cur, lambda col: scope.name(col, out_names))
+        cur = self.order_and_limit(sel, order, cur, lambda col: output.find(col, scope))
         return self.finish(cur, target, first_new)
 
-    def order_and_limit(self, node: exp.Expression, cur: str, column_name) -> str:
-        order = node.args.get("order")
+    @staticmethod
+    def sort_keys(order: exp.Order, column_name) -> list[tuple[str, bool]]:
+        keys = []
+        for o in order.expressions:
+            col = o.this
+            if not isinstance(col, exp.Column):
+                raise Unsupported(f"ORDER BY {col.sql(dialect='databricks')}: only columns are supported")
+            keys.append((column_name(col), bool(o.args.get("desc"))))
+        return keys
+
+    def sort_before(self, index: int, source: str, sel: exp.Select, order: exp.Order, scope: "_Scope") -> None:
+        """Sort step ``source`` before the SELECT list's own steps, which start at ``index``."""
+        aliases = {p.alias: p.this for p in sel.expressions if isinstance(p, exp.Alias)}
+
+        def input_name(col: exp.Column) -> str:
+            node = aliases.get(col.name, col) if not col.table else col
+            if not isinstance(node, exp.Column):
+                raise Unsupported(f"ORDER BY mixes the computed column {col.name} with a column that isn't in the "
+                                  "SELECT list; add that column to the SELECT list, or compute "
+                                  f"{col.name} in an earlier CTE")
+            return scope.name(node)
+
+        projection = self.q.steps[index:]
+        del self.q.steps[index:]
+        name = self.new_step("Sorted Rows", ir.Sort(self.sort_keys(order, input_name)), source)
+        for step in projection:
+            if step.input == source:
+                step.input = name
+        self.q.steps.extend(projection)
+
+    def order_and_limit(self, node: exp.Expression, order: exp.Order | None, cur: str, column_name) -> str:
         if order is not None:
-            keys = []
-            for o in order.expressions:
-                col = o.this
-                if not isinstance(col, exp.Column):
-                    raise Unsupported(f"ORDER BY {col.sql(dialect='databricks')}: only columns are supported")
-                keys.append((column_name(col), bool(o.args.get("desc"))))
-            cur = self.new_step("Sorted Rows", ir.Sort(keys), cur)
+            cur = self.new_step("Sorted Rows", ir.Sort(self.sort_keys(order, column_name)), cur)
 
         limit = node.args.get("limit")
         if limit is not None:
@@ -333,7 +371,7 @@ class _Compiler:
         cur = self.new_step("Appended Query", ir.Combine(inputs[1:]), inputs[0])
         if distinct:
             cur = self.new_step("Removed Duplicates", ir.Distinct(), cur)
-        cur = self.order_and_limit(node, cur, lambda col: col.name)
+        cur = self.order_and_limit(node, node.args.get("order"), cur, lambda col: col.name)
         return self.finish(cur, target, first_new)
 
     def _union_branches(self, node: exp.Expression, distinct: bool, by_name: bool) -> list[exp.Expression]:
@@ -397,6 +435,11 @@ class _Compiler:
         lkeys, rkeys = [], []
         using = join.args.get("using")
         if using:
+            if jkind in ("right", "full"):
+                k = using[0].name
+                raise Unsupported(f"{side} JOIN ... USING ({k}) returns one {k} column filled from either side, but a "
+                                  f"Power Query merge keeps the two apart; write ON {scope.left}.{k} = {ralias}.{k} "
+                                  f"and select COALESCE({scope.left}.{k}, {ralias}.{k}) AS {k}")
             for u in using:
                 lkeys.append(u.name)
                 rkeys.append(u.name)
@@ -444,7 +487,7 @@ class _Compiler:
         scope.joined.add(ralias)
         return step
 
-    def compile_projection(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, dict]:
+    def compile_projection(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, "_Output"]:
         star_excepts: list[str] | None = None
         items: list[tuple[str, exp.Expression]] = []
         for p in sel.expressions:
@@ -461,30 +504,55 @@ class _Compiler:
             name = p.alias_or_name
             items.append((name, inner))
 
-        out_names: dict[str, str] = {}
         if star_excepts is not None:
-            return self.compile_star(cur, star_excepts, items, scope), out_names
+            return self.compile_star(cur, star_excepts, items, scope)
 
-        adds, selected, renames = [], [], []
-        for name, node in items:
-            if isinstance(node, exp.Column):
+        # What each item reads, to tell when an alias is also the name of an input column.
+        reads = [{scope.name(c) for c in node.find_all(exp.Column)} for _, node in items]
+        where = sel.args.get("where")
+        inputs = set().union(*reads, {scope.name(c) for c in where.find_all(exp.Column)} if where else ())
+        casts, replaces, adds, selected, renames = [], [], [], [], []
+        output = _Output(names=[name for name, _ in items])
+        for i, (name, node) in enumerate(items):
+            if isinstance(node, exp.Column) and scope.name(node) not in selected:
                 src = scope.name(node)
                 selected.append(src)
                 if src != name:
                     renames.append((src, name))
-                out_names[name] = name
+                output.moved[src] = name
+                continue
+            e = self.expr(node, scope)
+            if not isinstance(node, exp.Column):
+                output.computed.add(name)
+            if name not in inputs:
+                adds.append((name, e))
+            elif _only_uses(e, name) and not any(name in r for j, r in enumerate(reads) if j != i):
+                # TRIM(Name) AS Name: change the column in place, as adding a second Name would fail.
+                if isinstance(e, ir.Cast) and e.operand == ir.Col(name):
+                    casts.append((name, e.type))
+                else:
+                    replaces.append((name, e))
             else:
-                adds.append((name, self.expr(node, scope)))
-                selected.append(name)
-                out_names[name] = name
+                tmp = f"__pbt_{name}"
+                adds.append((tmp, e))
+                renames.append((tmp, name))
+                selected.append(tmp)
+                continue
+            selected.append(name)
+        if casts:
+            cur = self.new_step("Changed Type", ir.ChangeTypes(casts), cur)
+        if replaces:
+            cur = self.new_step("Transformed Columns", ir.ReplaceColumns(replaces), cur)
         for name, e in adds:
-            cur = self.new_step(f"Added {name}", ir.AddColumn(name, e, _declared(e)), cur)
+            cur = self.new_step(f"Added {name}" if not name.startswith("__pbt_") else "Added Custom",
+                                ir.AddColumn(name, e, _declared(e)), cur)
         cur = self.new_step("Selected Columns" if not adds else "Removed Other Columns", ir.SelectColumns(selected), cur)
         if renames:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
-        return cur, out_names
+        return cur, output
 
-    def compile_star(self, cur: str, excepts: list[str], items, scope: "_Scope") -> str:
+    def compile_star(self, cur: str, excepts: list[str], items, scope: "_Scope") -> tuple[str, "_Output"]:
+        output = _Output(names=None)
         remaining = list(excepts)
         casts, replaces, renames, adds = [], [], [], []
         for name, node in items:
@@ -499,8 +567,11 @@ class _Compiler:
                     continue  # already present via * (e.g. a joined column)
                 if src in remaining and src != name:
                     renames.append((src, name))
+                    output.moved[src] = name
                     remaining.remove(src)
                     continue
+            else:
+                output.computed.add(name)
             e = self.expr(node, scope)
             if name in remaining:
                 remaining.remove(name)
@@ -520,13 +591,14 @@ class _Compiler:
         for name, e in adds:
             cur = self.new_step(f"Added {name}" if not name.startswith("__pbt_") else "Added Custom",
                                 ir.AddColumn(name, e, _declared(e)), cur)
+        output.dropped = set(remaining)
         if remaining:
             cur = self.new_step("Removed Columns", ir.RemoveColumns(remaining), cur)
         if renames:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
-        return cur
+        return cur, output
 
-    def compile_group(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, dict]:
+    def compile_group(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, "_Output"]:
         group = sel.args.get("group")
         keys = []
         for g in (group.expressions if group is not None else []):
@@ -575,10 +647,8 @@ class _Compiler:
             cur = self.new_step("Reordered Columns", ir.SelectColumns(order), cur)
         if renames:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
-        out = {name: name for name in order}
-        for a, b in renames:
-            out[b] = b
-        return cur, out
+        moved = dict(renames)
+        return cur, _Output(names=[moved.get(name, name) for name in order], moved=moved)
 
     def aggregate(self, node: exp.AggFunc, name: str, scope: "_Scope", pre_adds) -> ir.Aggregate:
         if isinstance(node, exp.Count):
@@ -748,13 +818,35 @@ class _Scope:
         self.joined: set[str] = set()
         self.aggregates: dict[str, str] = {}
 
-    def name(self, col: exp.Column, aliases: dict | None = None) -> str:
+    def name(self, col: exp.Column) -> str:
         table = col.table
         if table and (table, col.name) in self.map:
             return self.map[(table, col.name)]
         if table and table in self.joined:
             raise Unsupported(f"{table}.{col.name} isn't available here")
         return col.name
+
+
+@dataclass
+class _Output:
+    """What a SELECT list did to the columns it read, for resolving ORDER BY."""
+
+    names: list[str] | None  # the columns it returns; None when * returns ones pbt can't list
+    moved: dict[str, str] = field(default_factory=dict)  # input column -> the name it's returned under
+    computed: set[str] = field(default_factory=set)  # names that hold an expression's result
+    dropped: set[str] = field(default_factory=set)  # input columns left out of a *
+
+    def find(self, col: exp.Column, scope: _Scope) -> str | None:
+        """The returned column an ORDER BY column means, or None when it isn't returned."""
+        aliases = self.names if self.names is not None else [*self.moved.values(), *self.computed]
+        if not col.table and col.name in aliases:
+            return col.name
+        name = scope.name(col)
+        if name in self.moved:
+            return self.moved[name]
+        if name in self.dropped or name in self.computed or (self.names is not None and name not in self.names):
+            return None
+        return name
 
 
 _SETOP_REASON = ("{op} is not supported yet; a LEFT ANTI JOIN (for EXCEPT) or an INNER JOIN "
