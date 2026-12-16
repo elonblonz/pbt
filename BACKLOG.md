@@ -36,8 +36,9 @@ the top unchecked item and follows your notes.
 
 ## Schema awareness
 
-- [ ] **Read column lists and types from TMDL `column` definitions** into a
-      per-table schema object (no behaviour change yet; tested on the sample model).
+- [x] **Read column lists and types from TMDL `column` definitions** into a
+      per-table schema object (`pbt.schema.read_schema`). Uses the Power Query
+      name (`sourceColumn`), and leaves out DAX columns and calculated tables.
 - [ ] **Expand `SELECT *` across joins** using the schema, so `l.*, r.*` and
       `SELECT *` joins compile to an expand of the right-hand columns.
 - [ ] **`Table.ReorderColumns` ⇄ explicit column list** using the schema.
