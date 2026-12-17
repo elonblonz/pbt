@@ -20,6 +20,7 @@ from ..emit.sql import UNTRANSLATED
 from ..ir import Unsupported
 from ..m.connection import binding_names
 from ..m.parser import MParseError
+from .resolve import JoinedTable, conjuncts, own_columns, qualify
 
 _SOURCE_BLOCK = re.compile(r"/\*\s*pbt:source[ \t]+(?P<name>[^\n]+)\n(?P<body>.*?)\*/", re.S)
 _RAW_BLOCK = re.compile(r"/\*\s*pbt:raw-m(?:[ \t]+after[ \t]+(?P<after>[^\n]+))?\n(?P<body>.*?)\*/", re.S)
@@ -249,6 +250,8 @@ class _Compiler:
     def compile_select(self, sel: exp.Expression, target: str | None) -> str:
         while isinstance(sel, (exp.Subquery, exp.Paren)):
             sel = sel.this
+        if sel.args.get("with") or sel.args.get("with_"):
+            raise Unsupported("WITH inside a subquery or CTE is not supported yet; move its CTEs to the top of the query")
         if isinstance(sel, exp.Union):
             return self.compile_union(sel, target)
         if isinstance(sel, exp.SetOperation):
@@ -267,8 +270,9 @@ class _Compiler:
         cur, left_alias = self.source(from_.this)
         scope = _Scope(left_alias, _stars(sel))
 
-        for join in sel.args.get("joins") or []:
-            cur = self.compile_join(sel, join, cur, scope)
+        for join, right, ralias, source_steps in self.join_sources(sel, cur, left_alias):
+            self.q.steps += source_steps
+            cur = self.compile_join(sel, join, cur, right, ralias, scope)
         scope.check_stars()
 
         where = sel.args.get("where")
@@ -425,7 +429,28 @@ class _Compiler:
                     f"and these branches name them differently ({', '.join(lists[0])} vs {', '.join(names)}); "
                     "alias the columns so every branch uses the same names in the same order")
 
-    def compile_join(self, sel: exp.Select, join: exp.Join, cur: str, scope: "_Scope") -> str:
+    def join_sources(self, sel: exp.Select, left: str, left_alias: str) -> list[tuple[exp.Join, str, str, list[ir.Step]]]:
+        """The (join, step, alias, steps that make it) of each JOIN, with every column in ``sel`` given its table.
+
+        The steps are taken back out of the plan, for the caller to add just before the join that reads them.
+        """
+        joins = sel.args.get("joins") or []
+        if not joins:
+            return []
+        first = len(self.q.steps)
+        tables = [JoinedTable(left_alias, step_columns(self.q, left, self.lookup))]
+        out = []
+        for join in joins:
+            start = len(self.q.steps)
+            right, alias = self.source(join.this)
+            out.append((join, right, alias, self.q.steps[start:]))
+            tables.append(JoinedTable(alias, step_columns(self.q, right, self.lookup), join,
+                                      returned=(join.kind or "").upper() != "ANTI"))
+        self.q.warnings += qualify(sel, tables)
+        del self.q.steps[first:]
+        return out
+
+    def compile_join(self, sel: exp.Select, join: exp.Join, cur: str, right: str, ralias: str, scope: "_Scope") -> str:
         side = (join.side or "").upper()
         kind = (join.kind or "").upper()
         if kind in ("CROSS", "SEMI") or (kind == "ANTI" and side != "LEFT"):
@@ -433,16 +458,10 @@ class _Compiler:
         jkind = {"": "inner", "LEFT": "left", "RIGHT": "right", "FULL": "full"}[side]
         if kind == "ANTI":
             jkind = "left_anti"
-        right, ralias = self.source(join.this)
 
         lkeys, rkeys = [], []
         using = join.args.get("using")
         if using:
-            if jkind in ("right", "full"):
-                k = using[0].name
-                raise Unsupported(f"{side} JOIN ... USING ({k}) returns one {k} column filled from either side, but a "
-                                  f"Power Query merge keeps the two apart; write ON {scope.left}.{k} = {ralias}.{k} "
-                                  f"and select COALESCE({scope.left}.{k}, {ralias}.{k}) AS {k}")
             for u in using:
                 lkeys.append(u.name)
                 rkeys.append(u.name)
@@ -450,7 +469,7 @@ class _Compiler:
             on = join.args.get("on")
             if on is None:
                 raise Unsupported("joins need an ON or USING condition")
-            for cond in _conjuncts(on):
+            for cond in conjuncts(on):
                 if not (isinstance(cond, exp.EQ) and isinstance(cond.this, exp.Column) and isinstance(cond.expression, exp.Column)):
                     raise Unsupported(f"join condition {cond.sql(dialect='databricks')}: only column = column is supported")
                 a, b = cond.this, cond.expression
@@ -735,6 +754,10 @@ class _Compiler:
 
         having = sel.args.get("having")
         if having is not None:
+            keys_by_alias = {name: src for src, name in renames if name not in keys}
+            for c in own_columns(having):  # SELECT Region AS R ... HAVING R = 'x': the rename comes later
+                if not c.table and c.name in keys_by_alias:
+                    c.set("this", exp.to_identifier(keys_by_alias[c.name]))
             scope.aggregates = agg_names
             pred = self.expr(having.this, scope)
             scope.aggregates = {}
@@ -1027,22 +1050,13 @@ def _stars(sel: exp.Select) -> list[tuple[str, list[exp.Expression]]]:
 
 def _columns_read(sel: exp.Select) -> list[exp.Column]:
     """The columns a SELECT names, other than in an EXCEPT list: the SELECT list's first, in its order."""
-    listed = [c for p in sel.expressions for c in p.find_all(exp.Column)]
+    listed = [c for p in sel.expressions for c in own_columns(p)]
     seen = {id(c) for c in listed}
-    return [c for c in listed + [c for c in sel.find_all(exp.Column) if id(c) not in seen]
-            if not isinstance(c.this, exp.Star) and c.find_ancestor(exp.Star) is None]
+    return listed + [c for c in own_columns(sel) if id(c) not in seen]
 
 
 def _star_has_modifiers(star: exp.Star) -> bool:
     return any(star.args.get(k) for k in ("except", "except_", "replace", "replace_", "rename"))
-
-
-def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
-    while isinstance(node, exp.Paren):
-        node = node.this
-    if isinstance(node, exp.And):
-        return _conjuncts(node.this) + _conjuncts(node.expression)
-    return [node]
 
 
 def _inside(node: exp.Expression, container: exp.Expression) -> bool:

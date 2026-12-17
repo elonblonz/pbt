@@ -98,7 +98,9 @@ def _aggregate(a: ir.Aggregate, rows: list[dict]):
     if a.func == "count_star":
         return len(rows)
     vals = [r[a.column] for r in rows if r[a.column] is not None]
-    return {"sum": sum, "count": len, "min": min, "max": max}[a.func](vals)
+    if a.func == "count":
+        return len(vals)
+    return {"sum": sum, "min": min, "max": max}[a.func](vals) if vals else None
 
 
 def _step(op: ir.Op, t: Table, done: dict[str, Table]) -> Table:
@@ -133,7 +135,8 @@ def _step(op: ir.Op, t: Table, done: dict[str, Table]) -> Table:
     if isinstance(op, ir.Group):
         t.need([*op.keys, *(a.column for a in op.aggregates if a.column)])
         key = lambda r: tuple(r[k] for k in op.keys)  # noqa: E731
-        groups = [(k, list(g)) for k, g in groupby(sorted(t.rows, key=key), key)]
+        nulls_first = lambda r: [(v is not None, v) for v in key(r)]  # noqa: E731
+        groups = [(k, list(g)) for k, g in groupby(sorted(t.rows, key=nulls_first), key)]
         return Table([*op.keys, *(a.name for a in op.aggregates)],
                      [(*k, *(_aggregate(a, g) for a in op.aggregates)) for k, g in groups])
     if isinstance(op, ir.Join):

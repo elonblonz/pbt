@@ -38,7 +38,7 @@ pbt check MyReport.SemanticModel
 pbt convert query.m              # M   -> SQL (flags go to stderr)
 pbt convert query.m --to pyspark # M   -> PySpark
 pbt convert query.sql            # SQL -> M
-pbt convert query.sql --model MyReport.SemanticModel   # look up other queries' columns, for SELECT * joins
+pbt convert query.sql --model MyReport.SemanticModel   # look up other queries' columns, for joins
 ```
 
 Example `import` output:
@@ -100,6 +100,21 @@ LEFT JOIN Customers c ON o.CustomerID = c.CustomerID
 - **Other columns with the same name** on both sides are refused, because Power Query can't hold two. Use `* EXCEPT (c.Name)`, or `* EXCEPT (c.Name), c.Name AS CustomerName`.
 - If pbt can't see the left table's columns (here `dbo.Orders`), `pbt build` prints a warning listing the names to check.
 - `o.*`, `c.*` and `c.* EXCEPT (…)` work too. When the joined query's columns change, `pbt check` reports the query as stale until you run `pbt build` again.
+
+### Columns without a table alias
+
+In a query with joins you can leave the alias off. pbt finds the table each column belongs to, using the same column lists as `SELECT *`:
+
+```sql
+SELECT Region, Tier          -- Tier is expanded from Customers
+FROM Orders o
+JOIN Customers c ON o.CustomerID = c.CustomerID
+```
+
+- A column that's in two of the tables is refused, as in SQL: write `c.Name` or `p.Name`. The exception is the key of an inner or left join, where pbt takes the left one.
+- A name that's in none of them is refused too, so a typo shows up in `pbt build` rather than at the next refresh. If the column is new and the model hasn't been refreshed since, write the alias (`o.NewColumn`) and pbt takes your word for it.
+- When pbt can't see the columns of two or more of the tables (`dbo.Orders` joined to `dbo.Customers`), it reads the column from the `FROM` table and `pbt build` prints a warning. Write the alias to be sure.
+- A name from the `SELECT` list can be used again further along it, and in `GROUP BY`, `HAVING` and `ORDER BY`: `SELECT c.Tier AS T, UPPER(T) AS Caps`.
 
 ### Databricks (Unity Catalog)
 
@@ -202,6 +217,7 @@ src/pbt/
   m/to_ir.py       M -> plan, with flags + raw-M tail
   m/connection.py  split a connection into its navigation steps
   sql/to_ir.py     Spark SQL -> plan (via sqlglot)
+  sql/resolve.py   which joined table each column without an alias belongs to
   ir.py            the shared plan: named steps, expressions, flags
   columns.py       which columns each step of a plan returns
   schema.py        column names and types from TMDL, and lookup by query name

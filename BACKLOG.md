@@ -44,12 +44,18 @@ the top unchecked item and follows your notes.
       come from the joined query's steps, then from TMDL. Same-named join keys
       are returned once; other same-named columns are refused with the `EXCEPT`
       to write. `pbt check` reports a query as stale when those columns change.
-- [ ] **Unqualified columns from a joined table.** `SELECT Region, Tier FROM Orders o
-      JOIN Customers c …` should find `Tier` in Customers using the schema. Today
-      only `c.Tier` is expanded, so the M asks for a column that isn't there.
+- [x] **Unqualified columns from a joined table.** `SELECT Region, Tier FROM Orders o
+      JOIN Customers c …` finds `Tier` in Customers using the schema, in every clause
+      and in `ON` / `USING`. Names in two tables or in none are refused; pbt warns
+      when it can't see enough tables to tell.
 - [ ] **Name clashes pbt can't see.** `SELECT o.Region, c.Name FROM dbo.Orders o JOIN …`
       fails to refresh if `dbo.Orders` also has a `Name`. Warn, or expand under a
       temporary name.
+      *To decide (Lewis):* a temporary name is always safe but adds a rename step to
+      most joins on a database table. A warning keeps the M short but prints on
+      every such join. Without a note here, the next session uses the temporary name.
+- [ ] **Reusing a `SELECT` alias without a join.** `SELECT OrderID AS ID, ID * 2 AS Twice
+      FROM Orders` builds M that asks for a column `ID`. With a join it works.
 - [ ] **`Table.ReorderColumns` ⇄ explicit column list** using the schema.
 - [ ] **`Table.Unpivot` (explicit columns) ⇄ Spark `UNPIVOT`.**
 - [ ] **`Table.UnpivotOtherColumns` ⇄ `UNPIVOT`** using the schema to work out
@@ -104,6 +110,11 @@ the top unchecked item and follows your notes.
   converted value; SQL uses the original. `test_select_star_except_and_casts`
   expects today's behaviour, so it was left alone and listed under Known
   differences. Matching SQL means changing that test.
+
+- [x] More hand-written SQL that built M which failed to refresh: `HAVING` on a renamed
+      key (`SELECT Region AS R … HAVING R = 'x'`); an alias in a different case or one
+      that isn't in the query (`C.Tier`, `x.Tier`); `USING` on a key from an earlier join.
+- [x] `WITH` inside a subquery was silently dropped. Now refused, with a hint to move it.
 
 ## Desktop integration
 
