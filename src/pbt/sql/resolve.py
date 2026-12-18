@@ -245,6 +245,46 @@ class _Resolver:
                 f"{others[0]}.{self.guessed[0]}"]
 
 
+def lateral_aliases(sel: exp.Select, table: JoinedTable) -> list[str]:
+    """Without a join: replace a name the SELECT list gave further up with what it stands for, in place.
+
+    ``SELECT OrderID AS ID, ID * 2 AS Twice`` means ``OrderID * 2``. As in Spark, a column of the
+    table itself wins over the alias. When pbt can't see the table's columns and nothing else in
+    the query shows whether it has one, it reads the table's column, as before, and returns a warning.
+    """
+    warnings: dict[str, str] = {}
+    items = [(p.alias_or_name, p.this if isinstance(p, exp.Alias) else p) for p in sel.expressions]
+    known = set(table.columns.names)
+    for star in sel.find_all(exp.Star):  # * EXCEPT (b): the table has a b
+        known.update(c.name for c in star.args.get("except") or star.args.get("except_") or [])
+    where = sel.args.get("where")
+    known.update(c.name for c in (own_columns(where) if where is not None else []))
+    known.update(c.name for c in own_columns(sel) if c.table)
+    group = sel.args.get("group")
+    roots = list(enumerate(sel.expressions)) + [(len(items), g) for g in (group.expressions if group else [])]
+    for i, root in roots:
+        for col in own_columns(root):
+            if col.table or col.parent is sel or isinstance(col.find_ancestor(exp.AggFunc, exp.Select), exp.AggFunc):
+                continue
+            k = next((k for k, (n, node) in enumerate(items[:i])
+                      if n == col.name and not (isinstance(node, exp.Column) and node.name == col.name)), None)
+            if k is None:
+                continue
+            read_by_then = any(c.name == col.name and not c.table for _, p in roots[:k + 1] for c in own_columns(p))
+            if col.name in known or read_by_then:
+                continue  # the table's own column
+            node = items[k][1]
+            if not (table.columns.complete or col.name in table.columns.gone):
+                text = node.sql(dialect="databricks")
+                warnings.setdefault(col.name, (
+                    f"pbt can't see the columns of {table.alias}, so it reads {col.name} from {table.alias}, as SQL does "
+                    f"when the table has one. If you meant {text} AS {col.name} from the SELECT list, repeat {text}; "
+                    f"write {table.alias}.{col.name} to keep this reading without the warning"))
+                continue
+            col.replace(node.copy() if isinstance(node, exp.Column) else exp.Paren(this=node.copy()))
+    return list(warnings.values())
+
+
 def _id(name: str) -> exp.Identifier:
     return exp.to_identifier(name)
 

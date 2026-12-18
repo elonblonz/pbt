@@ -205,6 +205,7 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 - **Rounding:** M's `Number.Round` rounds half to even, so it becomes `BROUND`. SQL `ROUND` becomes `Number.Round(…, RoundingMode.AwayFromZero)`.
 - **Case-insensitive text matching** (`Comparer.OrdinalIgnoreCase`) becomes `LOWER()` on both sides.
 - **`Text.Middle` is 0-based and `SUBSTRING` is 1-based;** pbt adjusts the index.
+- **Names from the `SELECT` list** can be used further along it and in `GROUP BY`: `SELECT OrderID AS ID, ID * 2 AS Twice` computes `OrderID * 2`. As in Spark, a column of the table with that name wins over the alias. When pbt can't see the table's columns (a database table, say), it reads the table's column and `pbt build` prints a warning; repeat the expression, or write `Orders.ID`, to settle it.
 - **Appending:** `Table.Combine` lines columns up by name and fills missing ones with null; SQL `UNION ALL` lines them up by position. pbt writes `UNION ALL` and adds a `-- pbt:warning` so you check that every input has the same columns in the same order. In hand-written SQL, branches that list their columns must use the same names in the same order (or write `UNION ALL BY NAME`), otherwise pbt refuses rather than build M that pairs the wrong columns. The PySpark view uses `unionByName(..., allowMissingColumns=True)`, which matches M exactly.
 
 ### Known differences

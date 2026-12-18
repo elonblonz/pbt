@@ -64,8 +64,13 @@ the top unchecked item and follows your notes.
       *To decide (Lewis):* a temporary name would add a rename step to most hand-written
       queries on a database table, not only joins. Without a note here, the next session
       uses the temporary name only for names the left can't be shown not to have.
-- [ ] **Reusing a `SELECT` alias without a join.** `SELECT OrderID AS ID, ID * 2 AS Twice
-      FROM Orders` builds M that asks for a column `ID`. With a join it works.
+- [x] **Reusing a `SELECT` alias without a join.** `SELECT OrderID AS ID, ID * 2 AS Twice
+      FROM Orders` built M that asked for a column `ID`. Now uses what the alias stands
+      for, in the SELECT list and `GROUP BY`. The table's own column wins, as in Spark;
+      names in an `EXCEPT` list, `WHERE` or earlier in the list count as the table's.
+      When pbt can't see the table's columns it keeps today's reading (the table's
+      column) and warns, rather than refusing: a refusal would have broken swaps like
+      `OrderID AS CustomerID, CustomerID AS OrderID` on a database table.
 - [ ] **`Table.ReorderColumns` ⇄ explicit column list** using the schema.
 - [ ] **`Table.Unpivot` (explicit columns) ⇄ Spark `UNPIVOT`.**
 - [ ] **`Table.UnpivotOtherColumns` ⇄ `UNPIVOT`** using the schema to work out

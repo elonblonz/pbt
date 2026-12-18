@@ -20,7 +20,7 @@ from ..emit.sql import UNTRANSLATED
 from ..ir import Unsupported
 from ..m.connection import binding_names
 from ..m.parser import MParseError
-from .resolve import JoinedTable, conjuncts, own_columns, qualify
+from .resolve import JoinedTable, conjuncts, lateral_aliases, own_columns, qualify
 
 _SOURCE_BLOCK = re.compile(r"/\*\s*pbt:source[ \t]+(?P<name>[^\n]+)\n(?P<body>.*?)\*/", re.S)
 _RAW_BLOCK = re.compile(r"/\*\s*pbt:raw-m(?:[ \t]+after[ \t]+(?P<after>[^\n]+))?\n(?P<body>.*?)\*/", re.S)
@@ -436,6 +436,7 @@ class _Compiler:
         """
         joins = sel.args.get("joins") or []
         if not joins:
+            self.q.warnings += lateral_aliases(sel, JoinedTable(left_alias, step_columns(self.q, left, self.lookup)))
             return []
         first = len(self.q.steps)
         tables = [JoinedTable(left_alias, step_columns(self.q, left, self.lookup))]
