@@ -6,6 +6,9 @@ import datetime as dt
 import re
 
 from .. import ir
+from ..m import ast
+from ..m.connection import binding_names, split_connection
+from ..m.parser import MParseError
 
 M_KEYWORDS = {
     "and", "as", "each", "else", "error", "false", "if", "in", "is", "let", "meta", "not",
@@ -173,23 +176,37 @@ class _Emitter:
         self.q = q
         self.lines: list[str] = []
         self.taken = {s.name for s in q.steps}
+        if q.tail:
+            self.taken.update(q.tail_names, binding_names(q.tail.bindings))
+        self.bound: set[str] = set()
+        self.conn_steps: list[str] = []
+        self.nav_steps: dict[tuple, str] = {}  # (catalog,) / (catalog, schema) / (None, schema) -> step
 
     def bind(self, name: str, text: str) -> None:
         self.lines.append(f"{m_ident(name)} = {text}")
+        self.bound.add(name)
+
+    def new_name(self, base: str, ref: str) -> str:
+        """A name for a generated step: the one the raw tail uses for it, or ``base`` made unique."""
+        for name, r in self.q.tail_names.items():
+            if r == ref:
+                return name
+        name = ir.unique_name(base, self.taken)
+        self.taken.add(name)
+        return name
 
     def emit(self) -> str:
         q = self.q
         conn_name = None
-        if any(isinstance(s.op, ir.SourceTable) for s in q.steps):
+        tables = [s.op for s in q.steps if isinstance(s.op, ir.SourceTable)]
+        if tables or any(r.split(" ", 1)[0] in ("connection", "catalog", "schema") for r in q.tail_names.values()):
             if not q.connection:
-                tables = [s.op for s in q.steps if isinstance(s.op, ir.SourceTable)]
-                t = tables[0]
+                what = f"reads {tables[0].dotted}" if tables else "uses connection steps in its raw M"
                 raise ValueError(
-                    f"the query reads {'.'.join(p for p in (t.schema, t.table) if p)} but has no connection; "
+                    f"the query {what} but has no connection; "
                     "add a line like: -- pbt:connection Sql.Database(\"server\", \"database\")")
-            conn_name = "Source" if "Source" not in self.taken else ir.unique_name("Source", self.taken)
-            self.taken.add(conn_name)
-            self.bind(conn_name, q.connection)
+            self._check_connection(q)
+            conn_name = self._connect(self.new_name("Source", "connection 1"), q.connection)
 
         for step in q.steps:
             self.step(step, conn_name)
@@ -198,20 +215,126 @@ class _Emitter:
         if q.tail:
             if q.tail.after and output and q.tail.after != output:
                 self.bind(q.tail.after, m_ident(output))
+            self._bind_tail_names(conn_name)
             self.lines.extend(q.tail.bindings)
             body = q.tail.body
+            if not self.lines:
+                return body  # the whole query is raw M without a let (e.g. M pbt couldn't parse)
         else:
             body = m_ident(output) if output else "null"
         return m_let(self.lines, body)
+
+    def _connect(self, name: str, connection: str) -> str:
+        """Write the connection steps; returns the step that tables are navigated from."""
+        levels = ir.container_levels(connection)
+        self.conn_steps.append(name)
+        if not levels:
+            self.bind(name, connection)
+            return name
+        try:
+            call, keys = split_connection(connection)
+        except MParseError as exc:
+            raise ValueError(f"couldn't read the -- pbt:connection line: {exc}") from exc
+        if len(keys) != len(levels) or not all(
+                len(k.fields) == 1 and k.fields[0][0] in allowed for k, allowed in zip(keys, levels)):
+            path = "".join(f'{{[{allowed[0]} = "..."]}}[Data]' for allowed in levels)
+            raise ValueError(f"the {ir.connector(connection)} connection must say where the tables are; "
+                             f"use a line like: -- pbt:connection {call}{path}")
+        self.bind(name, call)
+        for i, key in enumerate(keys, 1):
+            value = key.fields[0][1]
+            # Power Query names a database step after the database, and Fabric steps Navigation 1, 2...
+            base = (value.value if key.fields[0][0] == "Name" and isinstance(value, ast.Literal)
+                    else f"Navigation {i}")
+            step = self.new_name(base, f"connection {i + 1}")
+            self.conn_steps.append(step)
+            self.bind(step, f"{m_ident(name)}{{{key.raw}}}[Data]")
+            name = step
+        return name
+
+    def _check_connection(self, q: ir.Query) -> None:
+        databricks = ir.is_databricks(q.connection)
+        for s in q.steps:
+            t = s.op
+            if not isinstance(t, ir.SourceTable):
+                continue
+            if t.catalog is not None and not databricks:
+                raise ValueError(
+                    f"{t.dotted} is a three-part name (catalog.schema.table), which needs a Databricks "
+                    "connection; use a line like: -- pbt:connection Databricks.Catalogs(\"host\", \"http-path\", "
+                    "[Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null])")
+            if databricks and (t.catalog is None or t.schema is None):
+                raise ValueError(
+                    f"{t.dotted}: on a Databricks connection, name tables as catalog.schema.table")
+
+    def _bind_tail_names(self, conn_name: str | None) -> None:
+        """Make sure every name the raw tail uses exists, adding `name = step` where it doesn't yet."""
+        for name, ref in self.q.tail_names.items():
+            if name in self.bound:
+                continue
+            kind, _, target = ref.partition(" ")
+            if kind == "connection":
+                step = self.conn_steps[int(target) - 1]
+            elif kind == "catalog":
+                step = self._catalog_step(ir.split_dotted(target)[0], conn_name)
+            elif kind == "schema":
+                parts = ir.split_dotted(target)
+                step = self._schema_step(parts[0], parts[1], conn_name) if len(parts) == 2 \
+                    else self._lakehouse_schema_step(parts[0], conn_name)
+            elif kind == "table":
+                step = next(s.name for s in self.q.steps
+                            if isinstance(s.op, ir.SourceTable) and ir.table_ref(s.op) == ref)
+            else:  # query, step (merge steps are always bound by their join)
+                step = target
+            if step != name:
+                self.bind(name, m_ident(step))
+
+    def _databricks_nav(self, op: ir.SourceTable, name: str, conn_name: str) -> None:
+        """Source -> catalog -> schema -> table, sharing catalog/schema steps within the query."""
+        parent = m_ident(self._schema_step(op.catalog, op.schema, conn_name))
+        self.bind(name, f"{parent}{{[Name={m_text(op.table)},Kind={m_text(op.kind)}]}}[Data]")
+
+    def _catalog_step(self, catalog: str, conn_name: str) -> str:
+        if (catalog,) not in self.nav_steps:
+            step = self.new_name(f"{catalog}_Database", "catalog " + ir.dotted(catalog))
+            self.nav_steps[(catalog,)] = step
+            self.bind(step, f'{m_ident(conn_name)}{{[Name={m_text(catalog)},Kind="Database"]}}[Data]')
+        return self.nav_steps[(catalog,)]
+
+    def _schema_step(self, catalog: str, schema: str, conn_name: str) -> str:
+        if (catalog, schema) not in self.nav_steps:
+            parent = self._catalog_step(catalog, conn_name)
+            step = self.new_name(f"{schema}_Schema", "schema " + ir.dotted(catalog, schema))
+            self.nav_steps[(catalog, schema)] = step
+            self.bind(step, f'{m_ident(parent)}{{[Name={m_text(schema)},Kind="Schema"]}}[Data]')
+        return self.nav_steps[(catalog, schema)]
+
+    def _lakehouse_schema_step(self, schema: str, conn_name: str) -> str:
+        if (None, schema) not in self.nav_steps:
+            step = self.new_name(f"{schema}_Schema", "schema " + ir.dotted(schema))
+            self.nav_steps[(None, schema)] = step
+            self.bind(step, f'{m_ident(conn_name)}{{[Id = {m_text(schema)}, ItemKind = "Schema"]}}[Data]')
+        return self.nav_steps[(None, schema)]
+
+    def _lakehouse_nav(self, op: ir.SourceTable, name: str, conn_name: str) -> None:
+        """Lakehouse -> schema (when it has schemas) -> table, sharing schema steps within the query."""
+        parent = conn_name if op.schema is None else self._lakehouse_schema_step(op.schema, conn_name)
+        self.bind(name, f'{m_ident(parent)}{{[Id = {m_text(op.table)}, ItemKind = "Table"]}}[Data]')
 
     def step(self, step: ir.Step, conn_name: str | None) -> None:
         op = step.op
         src = m_ident(step.input) if step.input else None
         name = step.name
         if isinstance(op, ir.SourceTable):
+            if op.catalog is not None:
+                self._databricks_nav(op, name, conn_name)
+                return
+            if ir.is_lakehouse(self.q.connection):
+                self._lakehouse_nav(op, name, conn_name)
+                return
             key = (f'[Schema={m_text(op.schema)},Item={m_text(op.table)}]' if op.schema
                    else f'[Item={m_text(op.table)}]')
-            self.bind(name, f"{conn_name}{{{key}}}[Data]")
+            self.bind(name, f"{m_ident(conn_name)}{{{key}}}[Data]")
         elif isinstance(op, ir.SourceQuery):
             if name != op.name:
                 self.bind(name, m_ident(op.name))
@@ -246,9 +369,11 @@ class _Emitter:
             self.bind(name, f"Table.FirstN({src}, {op.count})")
         elif isinstance(op, ir.Distinct):
             self.bind(name, f"Table.Distinct({src})")
+        elif isinstance(op, ir.Combine):
+            tables = m_list([src] + [m_ident(o) for o in op.others])
+            self.bind(name, f"Table.Combine({tables})")
         elif isinstance(op, ir.Join):
-            merge = op.merge_step or ir.unique_name("Merged Queries", self.taken)
-            self.taken.add(merge)
+            merge = op.merge_step or self.new_name("Merged Queries", f"merge {name}")
             nested = op.nested_column or op.right
             lk = m_list([m_text(k) for k in op.left_keys])
             rk = m_list([m_text(k) for k in op.right_keys])

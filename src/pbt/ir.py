@@ -7,6 +7,7 @@ any earlier step, another query, or a source table.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 # --------------------------------------------------------------------------- types
@@ -99,10 +100,62 @@ class Op:
 
 @dataclass
 class SourceTable(Op):
-    """A table reached through the query's connection, e.g. dbo.Orders."""
+    """A table reached through the query's connection.
+
+    ``dbo.Orders`` on a SQL Server or Fabric connection, or ``main.sales.orders``
+    on a Databricks (Unity Catalog) connection, where ``catalog`` is set and
+    ``kind`` is the navigation kind ("Table" or "View"). ``schema`` is None for
+    tables in a Fabric lakehouse that was created without schemas.
+    """
 
     schema: str | None
     table: str
+    catalog: str | None = None
+    kind: str = "Table"
+
+    @property
+    def dotted(self) -> str:
+        return ".".join(p for p in (self.catalog, self.schema, self.table) if p)
+
+
+    @property
+    def default_step_name(self) -> str:
+        """What pbt calls the step that navigates to this table."""
+        if self.catalog is not None:
+            return f"{self.table}_{self.kind}"
+        return f"{self.schema or DEFAULT_SCHEMA}_{self.table}"
+
+
+# The schema a lakehouse without schemas shows its tables under in its SQL analytics endpoint.
+DEFAULT_SCHEMA = "dbo"
+
+DATABRICKS_CONNECTORS = ("Databricks.Catalogs", "DatabricksMultiCloud.Catalogs")
+
+# Connectors that need navigation steps before they reach a database: for each step, the keys it may use.
+CONTAINER_LEVELS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "Sql.Databases": (("Name",),),
+    "Lakehouse.Contents": (("workspaceId", "workspaceName"), ("lakehouseId", "lakehouseName")),
+    "Fabric.Warehouse": (("workspaceId", "workspaceName"), ("warehouseId", "warehouseName")),
+}
+
+
+def connector(connection: str | None) -> str | None:
+    """The function a connection calls, e.g. "Sql.Database"."""
+    return connection.split("(", 1)[0].strip() if connection else None
+
+
+def container_levels(connection: str | None) -> tuple[tuple[str, ...], ...]:
+    return CONTAINER_LEVELS.get(connector(connection) or "", ())
+
+
+def is_databricks(connection: str | None) -> bool:
+    """True for a Unity Catalog connection such as Databricks.Catalogs("host", "path", [...])."""
+    return connector(connection) in DATABRICKS_CONNECTORS
+
+
+def is_lakehouse(connection: str | None) -> bool:
+    """True for a connection made with Fabric's Lakehouse connector."""
+    return connector(connection) == "Lakehouse.Contents"
 
 
 @dataclass
@@ -202,6 +255,18 @@ class Join(Op):
 
 
 @dataclass
+class Combine(Op):
+    """Append tables (M ``Table.Combine``, SQL ``UNION ALL``).
+
+    The step's ``input`` is the first table; ``others`` are the step names of
+    the rest, in order. M matches columns by name and fills missing ones with
+    null; plain SQL ``UNION ALL`` matches them by position.
+    """
+
+    others: list[str]
+
+
+@dataclass
 class Step:
     name: str
     op: Op
@@ -241,6 +306,9 @@ class Query:
     tail: RawTail | None = None
     flags: list[Flag] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # Names the raw tail uses that aren't plan steps, or that the SQL wouldn't keep:
+    # step name -> what it stands for (see "Step references" below).
+    tail_names: dict[str, str] = field(default_factory=dict)
 
     def step(self, name: str) -> Step:
         for s in self.steps:
@@ -258,6 +326,30 @@ class Query:
             return "full"
         translated = [s for s in self.steps if not isinstance(s.op, SOURCE_OPS)]
         return "partial" if translated else "failed"
+
+
+# ----------------------------------------------------------------- step references
+# What a name in Query.tail_names stands for, written as "<kind> <target>":
+#   connection 1         the connector call; 2, 3... the navigation steps after it
+#   catalog main         a Databricks catalog step
+#   schema main.sales    a schema step (Databricks, or "schema gold" in a lakehouse)
+#   table dbo.Orders     a source table
+#   query Customers      another query in the model
+#   merge Expanded x     the Table.NestedJoin step behind a join step
+#   step Filtered Rows   another name for a translated step (e.g. a dropped Table.Buffer)
+def dotted(*parts: str | None) -> str:
+    """Join name parts with dots, quoting any part that isn't a plain word."""
+    return ".".join(p if re.fullmatch(r"\w+", p) else "`" + p.replace("`", "``") + "`" for p in parts if p)
+
+
+def split_dotted(text: str) -> list[str]:
+    """The inverse of ``dotted``."""
+    return [p[1:-1].replace("``", "`") if p.startswith("`") else p
+            for p in re.findall(r"`(?:[^`]|``)*`|[^.`]+", text)]
+
+
+def table_ref(t: SourceTable) -> str:
+    return "table " + dotted(t.catalog, t.schema or DEFAULT_SCHEMA, t.table)
 
 
 class Unsupported(Exception):

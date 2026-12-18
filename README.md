@@ -11,7 +11,7 @@ existing M in .tmdl ──pbt import──▶ queries/*.sql ──you edit──
 
 - **Every Power Query step becomes one CTE** named after the step, so the SQL reads like the Applied Steps pane, and step names survive the round trip.
 - **Untranslatable steps are flagged with a reason**, for example *"Table.FillDown: fill down depends on row order; SQL needs an explicit ordering column"*. pbt converts everything up to that step and keeps the rest as raw M, attached after the SQL.
-- **The generated M is a build output.** `pbt check` fails CI if someone hand-edits it in Desktop, or edits the SQL without rebuilding.
+- **The generated M is a build output.** `pbt check` fails CI if someone hand-edits it in Desktop, edits the SQL without rebuilding, or changes the columns of a query that a `SELECT *` join uses.
 
 ## Install
 
@@ -38,6 +38,7 @@ pbt check MyReport.SemanticModel
 pbt convert query.m              # M   -> SQL (flags go to stderr)
 pbt convert query.m --to pyspark # M   -> PySpark
 pbt convert query.sql            # SQL -> M
+pbt convert query.sql --model MyReport.SemanticModel   # look up other queries' columns, for joins
 ```
 
 Example `import` output:
@@ -69,11 +70,117 @@ Table names resolve like this:
 | In SQL | Becomes in M |
 |---|---|
 | `dbo.Orders` | `Source{[Schema="dbo",Item="Orders"]}[Data]` on the `-- pbt:connection` |
+| `main.sales.orders` (Databricks connection) | Unity Catalog navigation: `main_Database` → `sales_Schema` → `orders_Table` |
+| `gold.orders` (Fabric Lakehouse or Warehouse connection) | workspace → lakehouse or warehouse → `orders` |
 | `Customers` (bare name) | a reference to the **Customers** query in the model |
 | a name from a `/* pbt:source … */` block | the raw M source steps in that block (Excel, CSV, SharePoint, native queries…) |
 | a CTE name | that step |
 
+In partly converted queries you may see lines like `-- pbt:step Orders = table dbo.Orders`. They record names that the raw M after the SQL still uses, so `pbt build` can define them again. Keep them while that raw M is there.
+
 You can also write SQL from scratch: `SELECT … FROM … JOIN … WHERE … GROUP BY … HAVING … ORDER BY … LIMIT` compiles to the equivalent Power Query steps.
+
+### `SELECT *` across joins
+
+Power Query has to name every column it expands from a merge, so pbt looks up the right-hand table's columns and lists them for you:
+
+```sql
+-- pbt:connection Sql.Database("srv", "db")
+SELECT *
+FROM dbo.Orders o
+LEFT JOIN Customers c ON o.CustomerID = c.CustomerID
+```
+
+```text
+#"Expanded Customers" = Table.ExpandTableColumn(#"Merged Queries", "Customers", {"Name", "Tier"}, {"Name", "Tier"})
+```
+
+- **Where the columns come from:** the steps of the joined query or CTE if they list them, otherwise the `column` definitions Power BI keeps in the TMDL file (as of the last refresh). pbt can't see the columns of a database table you join directly, such as `dbo.Customers`: list those, or join to a query that's in the model.
+- **Join keys:** with `ON o.CustomerID = c.CustomerID`, an inner or left join returns one `CustomerID`, the left one. Right and full joins need `COALESCE` written out, and pbt shows you how.
+- **Other columns with the same name** on both sides are refused, because Power Query can't hold two. Use `* EXCEPT (c.Name)`, or `* EXCEPT (c.Name), c.Name AS CustomerName`.
+- If pbt can't see the left table's columns (here `dbo.Orders`), `pbt build` prints a warning listing the names to check.
+- `o.*`, `c.*` and `c.* EXCEPT (…)` work too. When the joined query's columns change, `pbt check` reports the query as stale until you run `pbt build` again.
+
+### Columns without a table alias
+
+In a query with joins you can leave the alias off. pbt finds the table each column belongs to, using the same column lists as `SELECT *`:
+
+```sql
+SELECT Region, Tier          -- Tier is expanded from Customers
+FROM Orders o
+JOIN Customers c ON o.CustomerID = c.CustomerID
+```
+
+- A column that's in two of the tables is refused, as in SQL: write `c.Name` or `p.Name`. The exception is the key of an inner or left join, where pbt takes the left one.
+- A name that's in none of them is refused too, so a typo shows up in `pbt build` rather than at the next refresh. If the column is new and the model hasn't been refreshed since, write the alias (`o.NewColumn`) and pbt takes your word for it.
+- When pbt can't see the columns of two or more of the tables (`dbo.Orders` joined to `dbo.Customers`), it reads the column from the `FROM` table and `pbt build` prints a warning. Write the alias to be sure.
+- A name from the `SELECT` list can be used again further along it, and in `GROUP BY`, `HAVING` and `ORDER BY`: `SELECT c.Tier AS T, UPPER(T) AS Caps`.
+
+### Joining onto a database table
+
+`SELECT o.Region, c.Name FROM dbo.Orders o JOIN Customers c …` is fine in SQL even if `dbo.Orders` has a `Name` of its own. Power Query can't expand a second `Name` next to it, and pbt can't see `dbo.Orders`'s columns to check. So it expands the joined column under a temporary name and renames it once the other columns are gone:
+
+```text
+#"Expanded Customers" = Table.ExpandTableColumn(#"Merged Queries", "Customers", {"Name"}, {"c.Name"}),
+#"Selected Columns"   = Table.SelectColumns(#"Expanded Customers", {"Region", "c.Name"}),
+#"Renamed Columns"    = Table.RenameColumns(#"Selected Columns", {{"c.Name", "Name"}})
+```
+
+- This only happens when pbt can't see every column to the left of the join. Joining onto a query in the model, or a CTE that lists its columns, expands under the final name directly.
+- Next to `o.*`, the column keeps its name: `SELECT o.*, c.Tier` returns `dbo.Orders`'s own `Tier` too, in SQL as in M.
+- An aggregate without `AS` is named after the column as written: `SUM(c.Amount)` is `sum_Amount`. Two aggregates that end up with the same name are refused.
+
+### Databricks (Unity Catalog)
+
+Queries built with the Azure Databricks connector (`Databricks.Catalogs`, or `DatabricksMultiCloud.Catalogs`) navigate catalog → schema → table. pbt reads that as a three-part name and writes the same navigation steps back:
+
+```sql
+-- pbt:connection Databricks.Catalogs("adb-1111111111111111.1.azuredatabricks.net", "/sql/1.0/warehouses/0000000000000000", [Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null])
+-- pbt:view main.sales.v_customers
+SELECT o.region, c.segment, SUM(o.amount) AS revenue
+FROM main.sales.orders o
+JOIN main.sales.v_customers c ON o.customer_id = c.customer_id
+GROUP BY o.region, c.segment
+```
+
+```text
+main_Database    = Source{[Name="main",Kind="Database"]}[Data],
+sales_Schema     = main_Database{[Name="sales",Kind="Schema"]}[Data],
+orders_Table     = sales_Schema{[Name="orders",Kind="Table"]}[Data],
+v_customers_View = sales_Schema{[Name="v_customers",Kind="View"]}[Data],
+...
+```
+
+- Tables in the same catalog and schema share one catalog step and one schema step.
+- Power BI looks up views with `Kind="View"`, so `pbt import` lists each view in a `-- pbt:view` line. If you add a view to hand-written SQL, add that line too, or pbt navigates to it as a table.
+- On a Databricks connection, name every table as `catalog.schema.table`. Three-part names on any other connection are rejected with an explanation.
+- Native queries (`Databricks.Query`, `Value.NativeQuery`) are kept as raw M source steps.
+
+### Microsoft Fabric (Lakehouse, Warehouse, SQL endpoint)
+
+Fabric's connectors navigate workspace → lakehouse or warehouse → table. pbt puts the workspace and lakehouse in the `-- pbt:connection` line, so the SQL only has `schema.table`:
+
+```sql
+-- pbt:connection Lakehouse.Contents([]){[workspaceId = "00000000-0000-0000-0000-000000000001"]}[Data]{[lakehouseId = "00000000-0000-0000-0000-000000000002"]}[Data]
+SELECT region, SUM(amount) AS revenue
+FROM gold.orders
+GROUP BY region
+```
+
+```text
+Source           = Lakehouse.Contents([]),
+#"Navigation 1"  = Source{[workspaceId = "00000000-0000-0000-0000-000000000001"]}[Data],
+#"Navigation 2"  = #"Navigation 1"{[lakehouseId = "00000000-0000-0000-0000-000000000002"]}[Data],
+gold_Schema      = #"Navigation 2"{[Id = "gold", ItemKind = "Schema"]}[Data],
+gold_orders      = gold_Schema{[Id = "orders", ItemKind = "Table"]}[Data],
+...
+```
+
+- **Lakehouse without schemas:** tables appear as `dbo.<table>`, the name its SQL analytics endpoint uses, and `pbt import` adds the line `-- pbt:lakehouse no-schemas`. Add that line yourself when you write SQL for such a lakehouse.
+- **Warehouse:** the same, with `Fabric.Warehouse([])` and `warehouseId`.
+- **SQL endpoint:** `Sql.Database("….datawarehouse.fabric.microsoft.com", "MyLakehouse")` works like any SQL Server. `Sql.Databases("server")` followed by picking a database works too, as `Sql.Databases("server"){[Name="MyLakehouse"]}[Data]`.
+- The IDs can be parameters (`{[workspaceId = WorkspaceId]}`), or names (`workspaceName`, `lakehouseName`). pbt keeps whatever is there.
+- A query that reads from two lakehouses, or from `Files`, keeps its source steps as raw M.
 
 ## What converts
 
@@ -87,6 +194,7 @@ You can also write SQL from scratch: `SELECT … FROM … JOIN … WHERE … GRO
 | Group by: Sum, Average, Min, Max, Count rows, Count distinct | `GROUP BY` + aggregates |
 | Merge queries + expand (inner, left, right, full, left anti) | `JOIN` |
 | Sort, Keep top rows, Remove duplicates | `ORDER BY`, `LIMIT`, `DISTINCT` |
+| Append queries (`Table.Combine`) | `UNION ALL` (`UNION` becomes append + remove duplicates) |
 | Text, number and date functions; `??`; `List.Contains` | `UPPER`, `SUBSTRING`, `ROUND`/`BROUND`, `COALESCE`, `IN`, … |
 
 Things pbt **flags** (with the reason) include fill down/up, index columns, pivot/unpivot, "All Rows" groupings, removing duplicates on selected columns, custom functions, parameters inside expressions, web/API calls and window functions.
@@ -97,12 +205,15 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 - **Rounding:** M's `Number.Round` rounds half to even, so it becomes `BROUND`. SQL `ROUND` becomes `Number.Round(…, RoundingMode.AwayFromZero)`.
 - **Case-insensitive text matching** (`Comparer.OrdinalIgnoreCase`) becomes `LOWER()` on both sides.
 - **`Text.Middle` is 0-based and `SUBSTRING` is 1-based;** pbt adjusts the index.
+- **Names from the `SELECT` list** can be used further along it and in `GROUP BY`: `SELECT OrderID AS ID, ID * 2 AS Twice` computes `OrderID * 2`. As in Spark, a column of the table with that name wins over the alias. When pbt can't see the table's columns (a database table, say), it reads the table's column and `pbt build` prints a warning; repeat the expression, or write `Orders.ID`, to settle it.
+- **Appending:** `Table.Combine` lines columns up by name and fills missing ones with null; SQL `UNION ALL` lines them up by position. pbt writes `UNION ALL` and adds a `-- pbt:warning` so you check that every input has the same columns in the same order. In hand-written SQL, branches that list their columns must use the same names in the same order (or write `UNION ALL BY NAME`), otherwise pbt refuses rather than build M that pairs the wrong columns. The PySpark view uses `unionByName(..., allowMissingColumns=True)`, which matches M exactly.
 
 ### Known differences
 
 - In SQL, renamed or retyped columns move to the end of the column list. In M they stay in place. This doesn't affect the model.
 - An `ORDER BY` in a CTE isn't guaranteed to carry through later CTEs in Spark. In M, sort order is preserved.
-- pbt doesn't know your schemas yet, so `SELECT *` across a join, column reordering and unpivot-other-columns need explicit column lists.
+- `SELECT * EXCEPT (Amount), CAST(Amount AS BIGINT) AS Amount, Amount * 2 AS Doubled` changes the type first, so `Doubled` uses the converted `Amount`. SQL would use the original.
+- Column reordering and unpivot-other-columns don't use the model's column lists yet, so they stay as raw M.
 
 ## Azure DevOps
 
@@ -119,12 +230,16 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 src/pbt/
   m/parser.py      hand-written M parser (keeps source text for every node)
   m/to_ir.py       M -> plan, with flags + raw-M tail
+  m/connection.py  split a connection into its navigation steps
   sql/to_ir.py     Spark SQL -> plan (via sqlglot)
+  sql/resolve.py   which joined table each column without an alias belongs to
   ir.py            the shared plan: named steps, expressions, flags
+  columns.py       which columns each step of a plan returns
+  schema.py        column names and types from TMDL, and lookup by query name
   emit/sql.py      plan -> Spark SQL (one CTE per step)
   emit/m.py        plan -> M
   emit/pyspark.py  plan -> PySpark (output only for now)
-  tmdl.py          find/replace M in TMDL partitions and expressions
+  tmdl.py          find/replace M in TMDL partitions and expressions, read column definitions
   project.py       import / build / check
 ```
 
@@ -141,9 +256,10 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 
 ## Roadmap
 
+The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
+
 - PySpark → M (read PySpark DataFrame chains back in)
-- Databricks connector sources (`catalog.schema.table`), `UNION ALL` ⇄ `Table.Combine`
 - Window functions ⇄ index columns / fill down, given an ordering column
-- Schema awareness (from TMDL columns) to unlock `SELECT *` joins and unpivot
+- Use the TMDL column lists for column reordering and unpivot
 - Column-level lineage and a fold linter
 - External Tools button for Power BI Desktop

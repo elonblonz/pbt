@@ -117,9 +117,9 @@ def emit(q: ir.Query) -> str:
     out = [f"# pbt: query {q.name!r}. Each variable is one Power Query step.",
            "from pyspark.sql import functions as F", ""]
     for f in q.flags:
-        out.append(f"# pbt:flag {f}")
+        out.append(f"# pbt:flag {' '.join(str(f).split())}")
     for w in q.warnings:
-        out.append(f"# pbt:warning {w}")
+        out.append(f"# pbt:warning {' '.join(w.split())}")
     if q.flags or q.warnings:
         out.append("")
     for step in q.steps:
@@ -127,7 +127,7 @@ def emit(q: ir.Query) -> str:
         src = names.get(step.input) if step.input else None
         op = step.op
         if isinstance(op, ir.SourceTable):
-            line = f"spark.table({'.'.join(p for p in (op.schema, op.table) if p)!r})"
+            line = f"spark.table({op.dotted!r})"
         elif isinstance(op, ir.SourceQuery):
             line = f"spark.table({op.name!r})  # Power Query query {op.name!r}: point this at its table"
         elif isinstance(op, ir.SourcePrelude):
@@ -165,6 +165,9 @@ def emit(q: ir.Query) -> str:
             line = f"{src}.limit({op.count})"
         elif isinstance(op, ir.Distinct):
             line = f"{src}.distinct()"
+        elif isinstance(op, ir.Combine):
+            # unionByName with allowMissingColumns matches Table.Combine exactly (by name, nulls for gaps).
+            line = src + "".join(f".unionByName({names[o]}, allowMissingColumns=True)" for o in op.others)
         elif isinstance(op, ir.Join):
             right = names[op.right]
             how = {"inner": "inner", "left": "left", "right": "right", "full": "full",

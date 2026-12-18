@@ -9,6 +9,7 @@ import typer
 
 from . import __version__, ir
 from .project import build_model, check_model, compile_sql, convert_m, import_model
+from .schema import ModelColumns
 
 app = typer.Typer(help="pbt: edit Power Query as Spark SQL or PySpark, and compile it back to M.",
                   no_args_is_help=True, add_completion=False)
@@ -30,6 +31,8 @@ def convert(
     file: Path = typer.Argument(..., help="A .m/.pq file (M -> SQL/PySpark) or a .sql file (SQL -> M)."),
     to: str = typer.Option(None, "--to", help="sql | pyspark | m (default: sql for M input, m for SQL input)."),
     name: str = typer.Option(None, "--name", help="Query name (default: the file name)."),
+    model: Path = typer.Option(None, "--model", help="A *.SemanticModel folder to look up other queries' columns in "
+                                                     "(for SELECT * across a join)."),
 ) -> None:
     """Convert one query file and print the result."""
     text = file.read_text(encoding="utf-8")
@@ -38,7 +41,10 @@ def convert(
         if to not in (None, "m"):
             raise typer.BadParameter("SQL input can only be converted to M")
         try:
-            typer.echo(compile_sql(text, qname))
+            m_text, q = compile_sql(text, qname, ModelColumns(model) if model else None)
+            typer.echo(m_text)
+            for w in q.warnings:
+                typer.echo(f"! {w}", err=True)
         except (ir.Unsupported, ValueError) as exc:
             typer.echo(f"✘ can't convert: {getattr(exc, 'reason', exc)}", err=True)
             raise typer.Exit(1)

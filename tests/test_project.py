@@ -99,6 +99,39 @@ def test_convert_command(project, tmp_path):
     r = run("convert", str(tmp_path / "q.sql"))
     assert r.exit_code == 0, r.output
     assert "Table.Group(Orders" in r.output
-    (tmp_path / "bad.sql").write_text("SELECT * FROM a UNION SELECT * FROM b")
+    (tmp_path / "bad.sql").write_text("SELECT * FROM a EXCEPT SELECT * FROM b")
     r = run("convert", str(tmp_path / "bad.sql"))
     assert r.exit_code == 1
+
+
+DATABRICKS_TABLE = """table 'Order Lines'
+\tlineageTag: 9f8e7d
+
+\tpartition 'Order Lines' = m
+\t\tmode: import
+\t\tsource =
+{m}
+
+\tannotation PBI_ResultType = Table
+"""
+
+
+def test_databricks_table_import_build_check(project):
+    m_src = (Path(__file__).parent / "fixtures" / "databricks.m").read_text().strip()
+    indented = "\n".join("\t\t\t\t" + line for line in m_src.splitlines())
+    tables = project / "Sample.SemanticModel" / "definition" / "tables"
+    (tables / "Order Lines.tmdl").write_text(DATABRICKS_TABLE.format(m=indented))
+
+    r = run("import", "Sample.SemanticModel")
+    assert r.exit_code == 0, r.output
+    sql = project / "queries" / "Order Lines.sql"
+    text = sql.read_text()
+    assert "FROM main.sales.orders" in text and "-- pbt:view main.sales.v_customers" in text
+
+    sql.write_text(text.replace("order_year = 2026", "order_year >= 2025"))
+    r = run("build", "Sample.SemanticModel")
+    assert r.exit_code == 0, r.output
+    tmdl = (tables / "Order Lines.tmdl").read_text()
+    assert 'sales_Schema{[Name="v_customers",Kind="View"]}[Data]' in tmdl
+    assert "each [order_year] >= 2025" in tmdl
+    assert run("check", "Sample.SemanticModel").exit_code == 0
