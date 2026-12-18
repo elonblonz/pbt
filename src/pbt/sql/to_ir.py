@@ -490,7 +490,7 @@ class _Compiler:
             if jkind in ("inner", "left"):
                 scope.same_as.update({(ralias, r): l for l, r in zip(lkeys, rkeys)})
             columns = self.star_join_columns(right, ralias, jkind, before, scope) if scope.star_over(ralias) else []
-            columns += self.named_join_columns(sel, join, ralias, before.names, scope)
+            columns += self.named_join_columns(sel, join, ralias, before, scope)
         step = self.new_step(f"Expanded {right}" if columns else "Merged Queries",
                              ir.Join(right, lkeys, rkeys, jkind, columns), cur)
         scope.joined.add(ralias)
@@ -539,9 +539,15 @@ class _Compiler:
                 f"If so, leave it out with * EXCEPT ({ralias}.<column>)")
         return columns
 
-    def named_join_columns(self, sel: exp.Select, join: exp.Join, ralias: str, before: list[str],
+    def named_join_columns(self, sel: exp.Select, join: exp.Join, ralias: str, left: Columns,
                            scope: "_Scope") -> list[tuple[str, str]]:
-        """The right-hand columns the query names itself (ralias.col), as (column, name after the expand) pairs."""
+        """The right-hand columns the query names itself (ralias.col), as (column, name after the expand) pairs.
+
+        When pbt can't see every column to the left of the join (a database table, say), any name could
+        already be there, and expanding a second one fails the refresh. Such columns are expanded under
+        a temporary name, ralias.col, that the SELECT list renames once the left's other columns are gone.
+        """
+        before = left.names
         returned: dict[str, list[str]] = {}
         for p in sel.expressions:
             column = p.this if isinstance(p, exp.Alias) else p
@@ -558,6 +564,10 @@ class _Compiler:
             new = preferred.get(c.name, c.name)
             if new in (left_names if new == c.name else before) or new in scope.expanded:
                 new = f"{ralias}.{c.name}"
+            elif not (left.complete or new in left.gone or (scope.star_left and c.name in returned)):
+                # Next to a *, SQL returns the left's own copy too, so the name stays as the SQL wrote it.
+                new = f"{ralias}.{c.name}"
+                scope.temporary[new] = c.name
             columns.append((c.name, new))
             scope.map[(ralias, c.name)] = new
             scope.expanded[new] = None
@@ -599,6 +609,16 @@ class _Compiler:
             e = self.expr(node, scope)
             if not isinstance(node, exp.Column):
                 output.computed.add(name)
+            temp = self.temporary_source(e, name, i, reads, scope) if name not in inputs else None
+            if temp is not None:
+                # UPPER(c.Name) AS Name, with c.Name expanded under a temporary name: change it in place.
+                if isinstance(e, ir.Cast) and e.operand == ir.Col(temp):
+                    casts.append((temp, e.type))
+                else:
+                    replaces.append((temp, e))
+                selected.append(temp)
+                renames.append((temp, name))
+                continue
             if name not in inputs:
                 adds.append((name, e))
             elif _only_uses(e, name) and not any(name in r for j, r in enumerate(reads) if j != i):
@@ -625,6 +645,14 @@ class _Compiler:
         if renames:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
         return cur, output
+
+    @staticmethod
+    def temporary_source(e: ir.Expr, name: str, i: int, reads, scope: "_Scope") -> str | None:
+        """The joined column, under a temporary name, that ``e`` only reads and that is called ``name`` itself."""
+        for temp, own in scope.temporary.items():
+            if own == name and _only_uses(e, temp) and not any(temp in r for j, r in enumerate(reads) if j != i):
+                return temp
+        return None
 
     @staticmethod
     def merge_key_items(items, scope: "_Scope"):
@@ -743,11 +771,21 @@ class _Compiler:
                 raise Unsupported(f"{inner.sql(dialect='databricks')} is neither grouped nor aggregated")
             agg = self.aggregate(inner, name, scope, pre_adds)
             if not isinstance(p, exp.Alias):
-                agg.name = name = f"{agg.func}_{agg.column}" if agg.column else "count"
+                # Named after the column as the SQL writes it: SUM(c.Amount) is sum_Amount.
+                arg = inner.this.expressions[0] if isinstance(inner.this, exp.Distinct) else inner.this
+                column = arg.name if isinstance(arg, exp.Column) and not isinstance(arg.this, exp.Star) else agg.column
+                agg.name = name = f"{agg.func}_{column}" if column else "count"
             aggs.append(agg)
             agg_names[inner.sql(dialect="databricks")] = agg.name
             order.append(agg.name)
 
+        made = [*keys, *(a.name for a in aggs)]  # what Table.Group returns, before any rename
+        moved = dict(renames)
+        for names in (made, [moved.get(n, n) for n in order]):
+            twice = next((n for n in names if names.count(n) > 1), None)
+            if twice is not None:
+                raise Unsupported(f"the grouping would return two columns called {twice}; "
+                                  "give the aggregate a different name with AS")
         for tmp, e in pre_adds:
             cur = self.new_step("Added Custom", ir.AddColumn(tmp, e), cur)
         cur = self.new_step("Grouped Rows", ir.Group(keys, aggs), cur)
@@ -768,7 +806,6 @@ class _Compiler:
             cur = self.new_step("Reordered Columns", ir.SelectColumns(order), cur)
         if renames:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
-        moved = dict(renames)
         return cur, _Output(names=[moved.get(name, name) for name in order], moved=moved)
 
     def aggregate(self, node: exp.AggFunc, name: str, scope: "_Scope", pre_adds) -> ir.Aggregate:
@@ -948,6 +985,7 @@ class _Scope:
         self.same_as: dict[tuple[str, str], str] = {}
         self.same_name: dict[str, str] = {}  # the same, for expanded columns by their name in the plan
         self.right_excepts: set[int] = set()  # EXCEPT entries that turned out to be a joined table's
+        self.temporary: dict[str, str] = {}  # joined column expanded under a temporary name -> its own name
 
     def name(self, col: exp.Column) -> str:
         table = col.table

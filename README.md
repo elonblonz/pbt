@@ -116,6 +116,20 @@ JOIN Customers c ON o.CustomerID = c.CustomerID
 - When pbt can't see the columns of two or more of the tables (`dbo.Orders` joined to `dbo.Customers`), it reads the column from the `FROM` table and `pbt build` prints a warning. Write the alias to be sure.
 - A name from the `SELECT` list can be used again further along it, and in `GROUP BY`, `HAVING` and `ORDER BY`: `SELECT c.Tier AS T, UPPER(T) AS Caps`.
 
+### Joining onto a database table
+
+`SELECT o.Region, c.Name FROM dbo.Orders o JOIN Customers c …` is fine in SQL even if `dbo.Orders` has a `Name` of its own. Power Query can't expand a second `Name` next to it, and pbt can't see `dbo.Orders`'s columns to check. So it expands the joined column under a temporary name and renames it once the other columns are gone:
+
+```text
+#"Expanded Customers" = Table.ExpandTableColumn(#"Merged Queries", "Customers", {"Name"}, {"c.Name"}),
+#"Selected Columns"   = Table.SelectColumns(#"Expanded Customers", {"Region", "c.Name"}),
+#"Renamed Columns"    = Table.RenameColumns(#"Selected Columns", {{"c.Name", "Name"}})
+```
+
+- This only happens when pbt can't see every column to the left of the join. Joining onto a query in the model, or a CTE that lists its columns, expands under the final name directly.
+- Next to `o.*`, the column keeps its name: `SELECT o.*, c.Tier` returns `dbo.Orders`'s own `Tier` too, in SQL as in M.
+- An aggregate without `AS` is named after the column as written: `SUM(c.Amount)` is `sum_Amount`. Two aggregates that end up with the same name are refused.
+
 ### Databricks (Unity Catalog)
 
 Queries built with the Azure Databricks connector (`Databricks.Catalogs`, or `DatabricksMultiCloud.Catalogs`) navigate catalog → schema → table. pbt reads that as a three-part name and writes the same navigation steps back:

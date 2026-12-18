@@ -48,12 +48,22 @@ the top unchecked item and follows your notes.
       JOIN Customers c …` finds `Tier` in Customers using the schema, in every clause
       and in `ON` / `USING`. Names in two tables or in none are refused; pbt warns
       when it can't see enough tables to tell.
-- [ ] **Name clashes pbt can't see.** `SELECT o.Region, c.Name FROM dbo.Orders o JOIN …`
-      fails to refresh if `dbo.Orders` also has a `Name`. Warn, or expand under a
-      temporary name.
-      *To decide (Lewis):* a temporary name is always safe but adds a rename step to
-      most joins on a database table. A warning keeps the M short but prints on
-      every such join. Without a note here, the next session uses the temporary name.
+- [x] **Name clashes pbt can't see.** `SELECT o.Region, c.Name FROM dbo.Orders o JOIN …`
+      failed to refresh if `dbo.Orders` also has a `Name`. With no note here, this uses
+      the temporary name: when pbt can't see every column to the left of a join, the
+      joined columns are expanded as `c.Name` and renamed after the `SELECT` list (or
+      the grouping). Next to `o.*` the name stays as written, so imported M round-trips
+      unchanged. Unaliased aggregates are named after the column as written
+      (`SUM(c.Amount)` → `sum_Amount`), and two aggregates with one name are refused.
+      *To check (Lewis):* this adds a `Renamed Columns` step to most hand-written joins
+      on a database table. If you'd rather have a warning and shorter M, say so here.
+- [ ] **A computed column named like one pbt can't see.** `SELECT UPPER(City) AS Region
+      FROM dbo.Orders` adds a column `Region`, which fails to refresh if `dbo.Orders`
+      already has one (with or without a join). Same choice as above: add it under a
+      temporary name and rename after the `SELECT` list, or warn.
+      *To decide (Lewis):* a temporary name would add a rename step to most hand-written
+      queries on a database table, not only joins. Without a note here, the next session
+      uses the temporary name only for names the left can't be shown not to have.
 - [ ] **Reusing a `SELECT` alias without a join.** `SELECT OrderID AS ID, ID * 2 AS Twice
       FROM Orders` builds M that asks for a column `ID`. With a join it works.
 - [ ] **`Table.ReorderColumns` ⇄ explicit column list** using the schema.

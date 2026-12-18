@@ -29,7 +29,10 @@ def test_group_join_having_order_limit():
         ORDER BY Revenue DESC
         LIMIT 10""")
     assert 'Table.NestedJoin(dbo_Orders, {"CustomerID"}, dbo_Customers' in m_text
-    assert '{"Tier"}, {"CustomerTier"}' in m_text
+    # dbo.Orders may have its own Tier, so the expand uses a temporary name until the grouping is done.
+    assert '"dbo_Customers", {"Tier"}, {"c.Tier"})' in m_text
+    assert 'Table.Group(#"Added Custom", {"Region", "c.Tier"}' in m_text
+    assert '{{"c.Tier", "CustomerTier"}}' in m_text
     assert 'Text.StartsWith([Product], "Bike")' in m_text
     assert "List.Sum([__pbt_agg1])" in m_text
     assert "each [Revenue] > 1000" in m_text

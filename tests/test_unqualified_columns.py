@@ -128,7 +128,8 @@ def test_warns_when_it_has_to_guess():
     # One c.Tier is enough to know where Tier is.
     q = compile_(sql.format("Tier", "c.Tier").replace("Region", "o.Region"))
     assert q.warnings == []
-    assert next(s.op for s in q.steps if isinstance(s.op, ir.Join)).columns == [("Tier", "Tier")]
+    # From Customers, under a temporary name: pbt can't see whether dbo.Orders has a Tier too.
+    assert next(s.op for s in q.steps if isinstance(s.op, ir.Join)).columns == [("Tier", "c.Tier")]
 
 
 def test_an_alias_does_not_hide_the_column_it_reads():
@@ -156,6 +157,7 @@ def test_build_uses_the_models_columns(project):  # noqa: F811
         "LEFT JOIN Customers c ON o.CustomerID = c.CustomerID JOIN Stores s ON o.StoreID = s.StoreID")
     r = cli("build", "Sample.SemanticModel")
     assert r.exit_code == 0 and "warning" not in r.output, r.output
-    assert '"Customers", {"Tier"}, {"Tier"})' in sales_m(project)
-    assert '"Stores", {"City"}, {"City"})' in sales_m(project)
+    assert '"Customers", {"Tier"}, {"c.Tier"})' in sales_m(project)
+    assert '"Stores", {"City"}, {"s.City"})' in sales_m(project)
+    assert '{{"c.Tier", "Tier"}, {"s.City", "City"}}' in sales_m(project)
     assert cli("check", "Sample.SemanticModel").exit_code == 0
