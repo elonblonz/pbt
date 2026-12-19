@@ -130,6 +130,20 @@ JOIN Customers c ON o.CustomerID = c.CustomerID
 - Next to `o.*`, the column keeps its name: `SELECT o.*, c.Tier` returns `dbo.Orders`'s own `Tier` too, in SQL as in M.
 - An aggregate without `AS` is named after the column as written: `SUM(c.Amount)` is `sum_Amount`. Two aggregates that end up with the same name are refused.
 
+### Computed columns on a database table
+
+The same goes for a computed column, with or without a join. `SELECT OrderID, UPPER(City) AS Region FROM dbo.Orders` fails to refresh if `dbo.Orders` already has a `Region`, because Power Query can't add a second one. So pbt adds it under a temporary name and renames it after the `SELECT` list:
+
+```text
+#"Added Region"          = Table.AddColumn(dbo_Orders, "__pbt_Region", each Text.Upper([City])),
+#"Removed Other Columns" = Table.SelectColumns(#"Added Region", {"OrderID", "__pbt_Region"}),
+#"Renamed Columns"       = Table.RenameColumns(#"Removed Other Columns", {{"__pbt_Region", "Region"}})
+```
+
+- Only when pbt can't show the table lacks that name: a query in the model, a CTE that lists its columns, or a column the SQL already removed (`* EXCEPT (Region)`) gets the plain `Table.AddColumn`.
+- Next to a `*` nothing changes: `SELECT *, UPPER(City) AS Region` would return two `Region` columns in SQL too.
+- Queries made by `pbt import` aren't affected, so they still round-trip unchanged.
+
 ### Databricks (Unity Catalog)
 
 Queries built with the Azure Databricks connector (`Databricks.Catalogs`, or `DatabricksMultiCloud.Catalogs`) navigate catalog → schema → table. pbt reads that as a three-part name and writes the same navigation steps back:

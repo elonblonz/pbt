@@ -595,9 +595,11 @@ class _Compiler:
         # What each item reads, to tell when an alias is also the name of an input column.
         reads = [{scope.name(c) for c in node.find_all(exp.Column)} for _, node in items]
         where = sel.args.get("where")
+        left = step_columns(self.q, cur, self.lookup)
         inputs = set().union(*reads, {scope.name(c) for c in where.find_all(exp.Column)} if where else (),
-                             step_columns(self.q, cur, self.lookup).names)
+                             left.names)
         casts, replaces, adds, selected, renames = [], [], [], [], []
+        labels: dict[str, str] = {}  # temporary column -> the step name it's added under
         output = _Output(names=[name for name, _ in items])
         for i, (name, node) in enumerate(items):
             if isinstance(node, exp.Column) and scope.name(node) not in selected:
@@ -620,6 +622,16 @@ class _Compiler:
                 selected.append(temp)
                 renames.append((temp, name))
                 continue
+            if name not in inputs and not (left.complete or name in left.gone):
+                # UPPER(City) AS Region on a table pbt can't see into: it may already have a Region, and
+                # adding a second one fails the refresh. Add it under a temporary name, renamed once the
+                # table's other columns are gone.
+                tmp = f"__pbt_{name}"
+                adds.append((tmp, e))
+                labels[tmp] = f"Added {name}"
+                renames.append((tmp, name))
+                selected.append(tmp)
+                continue
             if name not in inputs:
                 adds.append((name, e))
             elif _only_uses(e, name) and not any(name in r for j, r in enumerate(reads) if j != i):
@@ -640,8 +652,8 @@ class _Compiler:
         if replaces:
             cur = self.new_step("Transformed Columns", ir.ReplaceColumns(replaces), cur)
         for name, e in adds:
-            cur = self.new_step(f"Added {name}" if not name.startswith("__pbt_") else "Added Custom",
-                                ir.AddColumn(name, e, _declared(e)), cur)
+            label = labels.get(name) or (f"Added {name}" if not name.startswith("__pbt_") else "Added Custom")
+            cur = self.new_step(label, ir.AddColumn(name, e, _declared(e)), cur)
         cur = self.new_step("Selected Columns" if not adds else "Removed Other Columns", ir.SelectColumns(selected), cur)
         if renames:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)

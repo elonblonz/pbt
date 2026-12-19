@@ -63,6 +63,8 @@ def value(e: ir.Expr, row: dict):
         return {"=": lambda: a == b, "<>": lambda: a != b, ">": lambda: a > b, "<": lambda: a < b,
                 ">=": lambda: a >= b, "<=": lambda: a <= b, "+": lambda: a + b, "-": lambda: a - b,
                 "*": lambda: a * b, "concat": lambda: a + b}[e.op]()
+    if isinstance(e, ir.Case):
+        return value(e.then, row) if value(e.cond, row) else value(e.else_, row)
     if isinstance(e, ir.Call):
         args = [value(a, row) for a in e.args]
         if e.name == "coalesce":

@@ -57,13 +57,16 @@ the top unchecked item and follows your notes.
       (`SUM(c.Amount)` → `sum_Amount`), and two aggregates with one name are refused.
       *To check (Lewis):* this adds a `Renamed Columns` step to most hand-written joins
       on a database table. If you'd rather have a warning and shorter M, say so here.
-- [ ] **A computed column named like one pbt can't see.** `SELECT UPPER(City) AS Region
-      FROM dbo.Orders` adds a column `Region`, which fails to refresh if `dbo.Orders`
-      already has one (with or without a join). Same choice as above: add it under a
-      temporary name and rename after the `SELECT` list, or warn.
-      *To decide (Lewis):* a temporary name would add a rename step to most hand-written
-      queries on a database table, not only joins. Without a note here, the next session
-      uses the temporary name only for names the left can't be shown not to have.
+- [x] **A computed column named like one pbt can't see.** `SELECT UPPER(City) AS Region
+      FROM dbo.Orders` added a column `Region`, which fails to refresh if `dbo.Orders`
+      already has one (with or without a join). With no note here, this uses the temporary
+      name: the column is added as `__pbt_Region` (step `Added Region`) and renamed after the
+      `SELECT` list, only when pbt can't show the table lacks that name. A query in the model,
+      a CTE that lists its columns, or a column already removed gets the plain add. Next to a
+      `*` nothing changes, and imported queries round-trip unchanged.
+      *To check (Lewis):* this adds a `Renamed Columns` step to most hand-written queries on a
+      database table. If you'd rather have a warning and shorter M for both this and the join
+      case, say so here and the next session will switch both.
 - [x] **Reusing a `SELECT` alias without a join.** `SELECT OrderID AS ID, ID * 2 AS Twice
       FROM Orders` built M that asked for a column `ID`. Now uses what the alias stands
       for, in the SELECT list and `GROUP BY`. The table's own column wins, as in Spark;

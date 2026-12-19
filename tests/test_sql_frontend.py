@@ -44,9 +44,11 @@ def test_projection_with_expressions_and_renames():
                       CASE WHEN Score >= 50 THEN 'Pass' ELSE 'Fail' END AS Result
                       FROM People WHERE Deleted IS NULL""")
     assert "Table.SelectRows(People, each [Deleted] = null)" in m_text
-    assert '"Clean", each Text.Upper(Text.Trim([Name]))' in m_text
+    # pbt can't see People's columns, so it may already have a Clean: added under a temporary name.
+    assert '"__pbt_Clean", each Text.Upper(Text.Trim([Name]))' in m_text
     assert 'if [Score] >= 50 then "Pass" else "Fail"' in m_text
     assert '{"Name", "FullName"}' in m_text
+    assert '{"__pbt_Clean", "Clean"}' in m_text and '{"__pbt_Result", "Result"}' in m_text
 
 
 def test_select_star_except_and_casts():
