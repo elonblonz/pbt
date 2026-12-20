@@ -353,6 +353,8 @@ class _Emitter:
             self.bind(name, f"Table.SelectColumns({src}, {m_list([m_text(c) for c in op.columns])})")
         elif isinstance(op, ir.RemoveColumns):
             self.bind(name, f"Table.RemoveColumns({src}, {m_list([m_text(c) for c in op.columns])})")
+        elif isinstance(op, ir.ReorderColumns):
+            self.bind(name, f"Table.ReorderColumns({src}, {m_list([m_text(c) for c in op.columns])})")
         elif isinstance(op, ir.RenameColumns):
             pairs = ["{" + f"{m_text(a)}, {m_text(b)}" + "}" for a, b in op.pairs]
             self.bind(name, f"Table.RenameColumns({src}, {m_list(pairs)})")

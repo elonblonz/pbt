@@ -120,6 +120,10 @@ def _step(op: ir.Op, t: Table, done: dict[str, Table]) -> Table:
         t.need(op.columns)
         keep = op.columns if isinstance(op, ir.SelectColumns) else [c for c in t.columns if c not in op.columns]
         return Table(keep, [{c: r[c] for c in keep} for r in t.rows])
+    if isinstance(op, ir.ReorderColumns):
+        t.need(op.columns)
+        order = ir.reorder(t.columns, op.columns)
+        return Table(order, [{c: r[c] for c in order} for r in t.rows])
     if isinstance(op, ir.RenameColumns):
         t.need(a for a, _ in op.pairs)
         new = dict(op.pairs)

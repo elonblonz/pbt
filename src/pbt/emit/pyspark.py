@@ -112,6 +112,17 @@ AGG = {"sum": "F.sum", "avg": "F.avg", "min": "F.min", "max": "F.max", "count": 
        "count_distinct": "F.countDistinct"}
 
 
+# Written once at the top of a script that reorders columns: Table.ReorderColumns exactly.
+REORDER_HELPER = [
+    "def reorder_columns(df, order):",
+    '    """Table.ReorderColumns: listed columns swap into the places they held; the others stay put."""',
+    "    queue = [c for c in order if c in df.columns]",
+    "    return df.select(*[queue.pop(0) if c in order else c for c in df.columns])",
+    "",
+    "",
+]
+
+
 def emit(q: ir.Query) -> str:
     names: dict[str, str] = {}
     out = [f"# pbt: query {q.name!r}. Each variable is one Power Query step.",
@@ -122,6 +133,8 @@ def emit(q: ir.Query) -> str:
         out.append(f"# pbt:warning {' '.join(w.split())}")
     if q.flags or q.warnings:
         out.append("")
+    if any(isinstance(s.op, ir.ReorderColumns) for s in q.steps):
+        out += REORDER_HELPER
     for step in q.steps:
         v = var(step.name, names)
         src = names.get(step.input) if step.input else None
@@ -147,6 +160,8 @@ def emit(q: ir.Query) -> str:
             line = f"{src}.select({', '.join(repr(c) for c in op.columns)})"
         elif isinstance(op, ir.RemoveColumns):
             line = f"{src}.drop({', '.join(repr(c) for c in op.columns)})"
+        elif isinstance(op, ir.ReorderColumns):
+            line = f"reorder_columns({src}, [{', '.join(repr(c) for c in op.columns)}])"
         elif isinstance(op, ir.RenameColumns):
             line = src + "".join(f".withColumnRenamed({a!r}, {b!r})" for a, b in op.pairs)
         elif isinstance(op, ir.ChangeTypes):

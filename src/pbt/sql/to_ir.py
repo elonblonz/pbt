@@ -28,6 +28,7 @@ _CONNECTION = re.compile(r"^--\s*pbt:connection\s+(?P<m>.+)$", re.M)
 _NO_SCHEMAS = re.compile(r"^--\s*pbt:lakehouse\s+no-schemas\s*$", re.M)
 _STEP = re.compile(r'^--\s*pbt:step\s+(?:#"(?P<quoted>(?:[^"]|"")*)"|(?P<bare>\S+))\s*=\s*(?P<ref>.+?)\s*$', re.M)
 _VIEW = re.compile(r"^--\s*pbt:view\s+(?P<name>.+?)\s*$", re.M)
+_REORDER = re.compile(r"^--\s*pbt:reorder\s+(?P<name>.+?)\s*$", re.M)
 _QUERY_NAME = re.compile(r"^--\s*pbt: query (?P<q>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")", re.M)
 
 SQL_TYPES = {
@@ -82,6 +83,7 @@ class _Compiler:
             self.q.connection = mt.group("m").strip()
         self.no_schemas = bool(_NO_SCHEMAS.search(sql)) and ir.is_lakehouse(self.q.connection)
         self.views = {mt.group("name") for mt in _VIEW.finditer(sql)}
+        self.reorders = {mt.group("name") for mt in _REORDER.finditer(sql)}
         for mt in _SOURCE_BLOCK.finditer(sql):
             bindings, _ = _parse_let(_unindent(mt.group("body")))
             self.preludes[mt.group("name").strip()] = bindings
@@ -180,9 +182,18 @@ class _Compiler:
             self.rename_step(out, self.q.tail.after)
             out = self.q.tail.after
         self.q.output = out
+        self.mark_reorders()
         if self.q.tail:
             self.add_tail_tables()
         return self.q
+
+    def mark_reorders(self) -> None:
+        """A CTE named in ``-- pbt:reorder`` that lists every column it reads, renaming none, is a reorder."""
+        for s in self.q.steps:
+            if s.name in self.reorders and isinstance(s.op, ir.SelectColumns) and s.name in self.ctes.values():
+                cols = step_columns(self.q, s.input, self.lookup)
+                if cols.complete and sorted(cols.names) == sorted(s.op.columns):
+                    s.op = ir.ReorderColumns(s.op.columns)
 
     @staticmethod
     def _is_untranslated_placeholder(tree: exp.Expression) -> bool:
@@ -590,7 +601,7 @@ class _Compiler:
                 items += [(c, exp.column(c, table=inner.table)) for c in scope.star_columns[inner.table]]
         items = self.merge_key_items(items, scope)
         if scope.star_left:
-            return self.compile_star(cur, items, scope)
+            return self.compile_star(cur, items, scope, self.columns_before_star(sel, scope))
 
         # What each item reads, to tell when an alias is also the name of an input column.
         reads = [{scope.name(c) for c in node.find_all(exp.Column)} for _, node in items]
@@ -682,8 +693,26 @@ class _Compiler:
                 raise Unsupported(f"the SELECT list returns two columns called {name}; rename or leave out one")
         return out
 
-    def compile_star(self, cur: str, items, scope: "_Scope") -> tuple[str, "_Output"]:
+    @staticmethod
+    def columns_before_star(sel: exp.Select, scope: "_Scope") -> list[str]:
+        """``SELECT a, b, * EXCEPT (a, b)``: the columns moved to the front, or [] when it isn't that shape."""
+        leading = []
+        for p in sel.expressions:
+            inner = p.this if isinstance(p, exp.Alias) else p
+            star = _star(inner)
+            if star is not None:
+                alias = "" if star is inner else inner.table
+                return leading if alias.lower() in ("", scope.left.lower()) else []
+            if not (isinstance(inner, exp.Column) and p.alias_or_name == inner.name):
+                return []
+            leading.append(scope.name(inner))
+        return []
+
+    def compile_star(self, cur: str, items, scope: "_Scope", leading: list[str] = ()) -> tuple[str, "_Output"]:
         output = _Output(names=None)
+        # SELECT a, b, * EXCEPT (a, b): a reorder, as long as every column before the * is one it leaves out.
+        excepted_left = scope.left_excepts()
+        moved = list(leading) if leading and all(c in excepted_left for c in leading) else []
         # Columns a * returns, as far as pbt knows, to catch an item that would repeat one.
         returned = {scope.returned_as(n) for n in step_columns(self.q, cur, self.lookup).names}
         items = self.star_items(items, returned, scope)
@@ -733,6 +762,21 @@ class _Compiler:
             cur = self.new_step("Removed Columns", ir.RemoveColumns(remaining), cur)
         if renames:
             cur = self.new_step("Renamed Columns", ir.RenameColumns(renames), cur)
+        if moved:
+            cols = step_columns(self.q, cur, self.lookup)
+            if not cols.complete:
+                # Power Query only moves the listed columns among their own places; see README.
+                cur = self.new_step("Reordered Columns", ir.ReorderColumns(moved), cur)
+                if len(moved) == 1:
+                    c = moved[0]
+                    self.q.warnings.append(
+                        f"SELECT {c}, * EXCEPT ({c}): moving {c} to the front does nothing in Power Query, "
+                        "which only swaps the listed columns among their own places, and pbt can't see the "
+                        "table's other columns; list every column in the order you want")
+            else:
+                order = moved + [c for c in cols.names if c not in moved]
+                if order != cols.names:
+                    cur = self.new_step("Reordered Columns", ir.ReorderColumns(order), cur)
         return cur, output
 
     @staticmethod

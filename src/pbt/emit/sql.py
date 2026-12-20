@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 
 from .. import ir
+from ..columns import step_columns
 from .m import m_ident, m_let
 
 SQL_TYPES = {
@@ -106,6 +107,19 @@ def aggregate(a: ir.Aggregate) -> str:
     return f"{body} AS {ident(a.name)}"
 
 
+def full_reorder(q: ir.Query, step: ir.Step) -> list[str] | None:
+    """Every column a reorder step returns, in order, when pbt can see them all.
+
+    The SQL then lists them, and a ``-- pbt:reorder`` line tells ``pbt build`` to
+    write Table.ReorderColumns rather than Table.SelectColumns. Otherwise the SQL
+    is ``SELECT a, b, * EXCEPT (a, b)``, which keeps columns pbt can't see.
+    """
+    cols = step_columns(q, step.input)
+    if cols.complete and all(c in cols.names for c in step.op.columns):
+        return ir.reorder(cols.names, step.op.columns)
+    return None
+
+
 def _comment_block(tag: str, lines: list[str]) -> str:
     body = "\n".join("  " + line for text in lines for line in text.splitlines())
     return f"/* pbt:{tag}\n{body.replace('*/', '* /')}\n*/"
@@ -148,6 +162,12 @@ class _Emitter:
             return f"SELECT {', '.join(ident(c) for c in op.columns)} FROM {src}"
         if isinstance(op, ir.RemoveColumns):
             return f"SELECT * EXCEPT ({', '.join(ident(c) for c in op.columns)}) FROM {src}"
+        if isinstance(op, ir.ReorderColumns):
+            full = full_reorder(self.q, step)
+            if full is not None:
+                return f"SELECT {', '.join(ident(c) for c in full)} FROM {src}"
+            listed = ", ".join(ident(c) for c in op.columns)
+            return f"SELECT {listed}, * EXCEPT ({listed}) FROM {src}"
         if isinstance(op, ir.RenameColumns):
             cols = ", ".join(ident(a) for a, _ in op.pairs)
             items = ", ".join(f"{ident(a)} AS {ident(b)}" for a, b in op.pairs)
@@ -197,6 +217,9 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
             views.append(s.op.dotted)
     for v in views:
         out.append(f"-- pbt:view {v}")
+    for s in q.steps:
+        if isinstance(s.op, ir.ReorderColumns) and full_reorder(q, s) is not None:
+            out.append(f"-- pbt:reorder {s.name}")
     for name, ref in (q.tail_names.items() if q.tail else ()):
         out.append(f"-- pbt:step {m_ident(name)} = {ref}")
     for f in q.flags:

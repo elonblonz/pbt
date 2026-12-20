@@ -74,7 +74,21 @@ the top unchecked item and follows your notes.
       When pbt can't see the table's columns it keeps today's reading (the table's
       column) and warns, rather than refusing: a refusal would have broken swaps like
       `OrderID AS CustomerID, CustomerID AS OrderID` on a database table.
-- [ ] **`Table.ReorderColumns` ⇄ explicit column list** using the schema.
+- [x] **`Table.ReorderColumns` ⇄ explicit column list.** A reorder step used to stop
+      translation there, so everything after it stayed raw M. When pbt can see every column
+      going in, the SQL lists them in Power Query's final order, plus a `-- pbt:reorder <step>`
+      line so `pbt build` writes `Table.ReorderColumns` again. Otherwise the SQL is
+      `SELECT a, b, * EXCEPT (a, b)`, which keeps the columns pbt can't see. Hand-written
+      `SELECT a, b, * EXCEPT (a, b)` becomes `Table.ReorderColumns`. Before, it silently left
+      the columns where they were. Power Query keeps unlisted columns in place (checked against
+      Microsoft's example and a second write-up); the PySpark view gets a helper that matches.
+      A partial list on known columns comes back as the full list, which gives the same order.
+      `MissingField` options are still flagged.
+      *To check (Lewis):* when a Desktop reorder lists every column of a database table, the
+      SQL reads `SELECT a, b, c, * EXCEPT (a, b, c)`, so the `*` keeps nothing. Databricks'
+      docs don't say whether an empty `* EXCEPT` is allowed. If it errors on your warehouse,
+      say so here and the next session will list the columns without the `*` when the
+      model's TMDL shows they're all there.
 - [ ] **`Table.Unpivot` (explicit columns) ⇄ Spark `UNPIVOT`.**
 - [ ] **`Table.UnpivotOtherColumns` ⇄ `UNPIVOT`** using the schema to work out
       the "other" columns.

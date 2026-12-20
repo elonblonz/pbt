@@ -203,6 +203,7 @@ gold_orders      = gold_Schema{[Id = "orders", ItemKind = "Table"]}[Data],
 | Filter rows (`Table.SelectRows`) | `WHERE` |
 | Add column, conditional column (`if … then … else`) | `expr AS col`, `CASE WHEN` |
 | Choose / remove / rename columns | `SELECT a, b`, `* EXCEPT (…)`, `a AS b` |
+| Reorder columns (`Table.ReorderColumns`) | `SELECT a, b, * EXCEPT (a, b)`, or every column in order when pbt knows them |
 | Change type | `CAST` |
 | Transform column (Upper, Trim, …), Replace values | `* EXCEPT (c), f(c) AS c` |
 | Group by: Sum, Average, Min, Max, Count rows, Count distinct | `GROUP BY` + aggregates |
@@ -220,6 +221,7 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 - **Case-insensitive text matching** (`Comparer.OrdinalIgnoreCase`) becomes `LOWER()` on both sides.
 - **`Text.Middle` is 0-based and `SUBSTRING` is 1-based;** pbt adjusts the index.
 - **Names from the `SELECT` list** can be used further along it and in `GROUP BY`: `SELECT OrderID AS ID, ID * 2 AS Twice` computes `OrderID * 2`. As in Spark, a column of the table with that name wins over the alias. When pbt can't see the table's columns (a database table, say), it reads the table's column and `pbt build` prints a warning; repeat the expression, or write `Orders.ID`, to settle it.
+- **Reordering:** `Table.ReorderColumns` leaves the columns it doesn't list where they are; the listed ones swap into the places they held. When pbt can see every column (after a Choose Columns step, say, or reading another query at `pbt build`), the SQL lists them all in Power Query's final order, with a `-- pbt:reorder <step>` line so `pbt build` writes `Table.ReorderColumns` again. Otherwise it writes `SELECT a, b, * EXCEPT (a, b)`, which keeps every column. Going the other way, `SELECT a, b, * EXCEPT (a, b)` becomes `Table.ReorderColumns`, listing every column when pbt can see them. The PySpark view adds a small `reorder_columns` helper that matches M exactly.
 - **Appending:** `Table.Combine` lines columns up by name and fills missing ones with null; SQL `UNION ALL` lines them up by position. pbt writes `UNION ALL` and adds a `-- pbt:warning` so you check that every input has the same columns in the same order. In hand-written SQL, branches that list their columns must use the same names in the same order (or write `UNION ALL BY NAME`), otherwise pbt refuses rather than build M that pairs the wrong columns. The PySpark view uses `unionByName(..., allowMissingColumns=True)`, which matches M exactly.
 
 ### Known differences
@@ -227,7 +229,8 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 - In SQL, renamed or retyped columns move to the end of the column list. In M they stay in place. This doesn't affect the model.
 - An `ORDER BY` in a CTE isn't guaranteed to carry through later CTEs in Spark. In M, sort order is preserved.
 - `SELECT * EXCEPT (Amount), CAST(Amount AS BIGINT) AS Amount, Amount * 2 AS Doubled` changes the type first, so `Doubled` uses the converted `Amount`. SQL would use the original.
-- Column reordering and unpivot-other-columns don't use the model's column lists yet, so they stay as raw M.
+- When pbt can't see every column (a database table, say), `SELECT a, b, * EXCEPT (a, b)` puts `a` and `b` first, while `Table.ReorderColumns` only swaps them among their own places. The two agree when the list names every column, as Power Query writes it. Moving a single column to the front this way does nothing in M, and `pbt build` warns about it. Column order doesn't affect the model.
+- Unpivot-other-columns doesn't use the model's column lists yet, so it stays as raw M.
 
 ## Azure DevOps
 
@@ -274,6 +277,6 @@ The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
 - PySpark → M (read PySpark DataFrame chains back in)
 - Window functions ⇄ index columns / fill down, given an ordering column
-- Use the TMDL column lists for column reordering and unpivot
+- Use the TMDL column lists for unpivot
 - Column-level lineage and a fold linter
 - External Tools button for Power BI Desktop

@@ -41,7 +41,6 @@ UNSUPPORTED_REASONS = {
     "Table.Pivot": "pivoting depends on the values in the data; not supported yet",
     "Table.Unpivot": "unpivoting needs the column list; not supported yet",
     "Table.UnpivotOtherColumns": "'unpivot other columns' needs the table's full schema, which pbt doesn't know",
-    "Table.ReorderColumns": "reordering needs the table's full column list, which pbt doesn't know",
     "Table.ExpandRecordColumn": "nested record columns have no flat SQL equivalent",
     "Table.ExpandListColumn": "nested list columns have no flat SQL equivalent",
     "Table.SplitColumn": "splitter functions are not supported yet",
@@ -66,7 +65,7 @@ TABLE_FUNCS = {
     "Table.SelectRows", "Table.SelectColumns", "Table.RemoveColumns", "Table.RenameColumns",
     "Table.TransformColumnTypes", "Table.TransformColumns", "Table.AddColumn", "Table.Group",
     "Table.Sort", "Table.FirstN", "Table.Distinct", "Table.Buffer", "Table.NestedJoin",
-    "Table.ReplaceValue", "Table.Combine",
+    "Table.ReplaceValue", "Table.Combine", "Table.ReorderColumns",
 }
 
 # Warning attached to every appended step: the two languages line columns up differently.
@@ -478,6 +477,17 @@ class _Converter:
     def _no_missing_field(self, args):
         if len(args) > 2:
             raise Unsupported("MissingField options are not supported")
+
+    def step_ReorderColumns(self, b, args, bindings, i):
+        src = self.table_input(args[0])
+        if len(args) > 2:
+            raise Unsupported("MissingField options are not supported")
+        columns = self.text_list(args[1])
+        twice = next((c for c in columns if columns.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        self.add(b.name, ir.ReorderColumns(columns), src)
+        return 1
 
     def step_RenameColumns(self, b, args, bindings, i):
         src = self.table_input(args[0])

@@ -62,6 +62,11 @@ def step_columns(q: ir.Query, step_name: str, lookup: ColumnLookup | None = None
         cols.remove(*new)
         cols.names = names
         cols.gone.difference_update(names)
+    elif isinstance(op, ir.ReorderColumns):
+        if cols.complete:
+            cols.names = ir.reorder(cols.names, op.columns)
+        else:
+            cols.add(*op.columns)  # a listed column must have been there
     elif isinstance(op, ir.ReplaceColumns):
         cols.add(*(c for c, _ in op.items))
     elif isinstance(op, ir.ChangeTypes):

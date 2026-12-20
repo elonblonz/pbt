@@ -206,6 +206,25 @@ class RemoveColumns(Op):
 
 
 @dataclass
+class ReorderColumns(Op):
+    """Put columns in a new order (M ``Table.ReorderColumns``); see ``reorder``."""
+
+    columns: list[str]
+
+
+def reorder(columns: list[str], order: list[str]) -> list[str]:
+    """The column order ``Table.ReorderColumns(t, order)`` returns when ``t`` has ``columns``.
+
+    The listed columns take the places the listed columns held, in the listed
+    order; columns it doesn't list stay where they are. Listing every column
+    simply gives that order.
+    """
+    listed = [c for c in order if c in columns]
+    queue = iter(listed)
+    return [next(queue) if c in listed else c for c in columns]
+
+
+@dataclass
 class RenameColumns(Op):
     pairs: list[tuple[str, str]]
 
