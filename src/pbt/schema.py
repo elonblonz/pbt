@@ -99,4 +99,4 @@ class ModelColumns:
                 return sql_to_ir(path.read_text(encoding="utf-8"), name, self)
             except (ir.Unsupported, ValueError):
                 pass  # pbt build reports it and leaves the M as it was
-        return m_to_ir(self.m[name], name)
+        return m_to_ir(self.m[name], name, self)

@@ -12,7 +12,7 @@ import re
 
 from .. import ir
 from ..columns import step_columns
-from .m import m_ident, m_let
+from .m import m_ident, m_let, m_text
 
 SQL_TYPES = {
     "text": "STRING", "number": "DOUBLE", "int": "BIGINT", "decimal": "DECIMAL(19,4)",
@@ -189,6 +189,10 @@ class _Emitter:
             return f"SELECT * FROM {src} LIMIT {op.count}"
         if isinstance(op, ir.Distinct):
             return f"SELECT DISTINCT * FROM {src}"
+        if isinstance(op, ir.Unpivot):
+            # Spark's default, EXCLUDE NULLS, drops null values as Table.Unpivot does.
+            cols = ", ".join(ident(c) for c in op.columns)
+            return f"SELECT * FROM {src} UNPIVOT ({ident(op.value)} FOR {ident(op.attribute)} IN ({cols}))"
         if isinstance(op, ir.Combine):
             parts = [src] + [self.ref(o) for o in op.others]
             return " UNION ALL ".join(f"SELECT * FROM {p}" for p in parts)
@@ -220,6 +224,9 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
     for s in q.steps:
         if isinstance(s.op, ir.ReorderColumns) and full_reorder(q, s) is not None:
             out.append(f"-- pbt:reorder {s.name}")
+        if isinstance(s.op, ir.Unpivot) and s.op.keep is not None:
+            keep = ", ".join(m_text(c) for c in s.op.keep)
+            out.append(f"-- pbt:unpivot-others {s.name} keep {{{keep}}}")
     for name, ref in (q.tail_names.items() if q.tail else ()):
         out.append(f"-- pbt:step {m_ident(name)} = {ref}")
     for f in q.flags:

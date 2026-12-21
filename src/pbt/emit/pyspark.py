@@ -180,6 +180,16 @@ def emit(q: ir.Query) -> str:
             line = f"{src}.limit({op.count})"
         elif isinstance(op, ir.Distinct):
             line = f"{src}.distinct()"
+        elif isinstance(op, ir.Unpivot):
+            # DataFrame.unpivot keeps nulls; Table.Unpivot (and SQL UNPIVOT) drop them.
+            if op.keep is None:
+                cols = ", ".join(repr(c) for c in op.columns)
+                ids, values = f"[c for c in {src}.columns if c not in ({cols},)]", f"[{cols}]"
+            else:  # Table.UnpivotOtherColumns: every column it doesn't keep, as M works out at each refresh
+                cols = ", ".join(repr(c) for c in op.keep)
+                ids, values = f"[{cols}]", f"[c for c in {src}.columns if c not in ({cols},)]"
+            line = (f"{src}.unpivot({ids}, {values}, {op.attribute!r}, {op.value!r})"
+                    f".where(F.col({op.value!r}).isNotNull())")
         elif isinstance(op, ir.Combine):
             # unionByName with allowMissingColumns matches Table.Combine exactly (by name, nulls for gaps).
             line = src + "".join(f".unionByName({names[o]}, allowMissingColumns=True)" for o in op.others)

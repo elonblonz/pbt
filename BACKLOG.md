@@ -89,9 +89,29 @@ the top unchecked item and follows your notes.
       docs don't say whether an empty `* EXCEPT` is allowed. If it errors on your warehouse,
       say so here and the next session will list the columns without the `*` when the
       model's TMDL shows they're all there.
-- [ ] **`Table.Unpivot` (explicit columns) ⇄ Spark `UNPIVOT`.**
-- [ ] **`Table.UnpivotOtherColumns` ⇄ `UNPIVOT`** using the schema to work out
-      the "other" columns.
+- [x] **`Table.Unpivot` (explicit columns) ⇄ Spark `UNPIVOT`.** `UNPIVOT (Value FOR Attribute
+      IN (a, b))`, on a table, CTE, subquery or joined table. Both drop nulls (Spark's default
+      `EXCLUDE NULLS`). `INCLUDE NULLS`, several value columns and `IN (a AS x)` are refused with
+      a hint. Hand-written `UNPIVOT` and `PIVOT` used to be **silently dropped** (the M returned the
+      table un-unpivoted); `PIVOT` is now refused. PySpark view: `DataFrame.unpivot` plus a null
+      filter.
+      *To check (Lewis):* Microsoft's docs only show unpivoting the last columns. pbt assumes
+      Attribute/Value go after all kept columns when the unpivoted ones sit mid-table (as Spark
+      does). Column order doesn't affect the model, but if Desktop puts them where the unpivoted
+      columns were, say so and the next session will match it.
+- [x] **`Table.UnpivotOtherColumns` ⇄ `UNPIVOT`** when pbt can see every column going in: earlier
+      steps, or another query in the model (its steps, then its TMDL columns; `pbt import` now
+      passes the model to the M reader). A `-- pbt:unpivot-others <step> keep {…}` line makes
+      `pbt build` write `UnpivotOtherColumns` again, but only while the input still has exactly
+      those columns plus the listed ones; if it gains one, `pbt check` says stale and the build
+      writes `Table.Unpivot` (what the SQL says) with a warning, rather than silently keeping it.
+      Straight from a database table it stays raw M: pbt can't see the table, and TMDL only has
+      the query's final columns.
+      *To decide (Lewis):* that database-table case is probably the most common one in practice
+      (unpivoting a budget sheet or wide fact table). Options: (a) leave it as raw M; (b) let you
+      write the column list into a `-- pbt:columns dbo.Budget Dept, Jan, Feb` line once, which
+      pbt then uses for unpivots, reorders and joins; (c) read column lists from the warehouse
+      (needs credentials, so probably not). (b) is one session's work if you want it.
 
 ## Window functions (given an ordering column)
 

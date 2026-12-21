@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 
 from .. import ir
+from ..columns import ColumnLookup, step_columns
 from ..ir import Unsupported
 from . import ast as m
 from .connection import one_line
@@ -39,8 +40,6 @@ UNSUPPORTED_REASONS = {
     "Table.AddIndexColumn": "index numbers depend on the current row order; SQL needs "
                             "ROW_NUMBER() OVER (ORDER BY <column>)",
     "Table.Pivot": "pivoting depends on the values in the data; not supported yet",
-    "Table.Unpivot": "unpivoting needs the column list; not supported yet",
-    "Table.UnpivotOtherColumns": "'unpivot other columns' needs the table's full schema, which pbt doesn't know",
     "Table.ExpandRecordColumn": "nested record columns have no flat SQL equivalent",
     "Table.ExpandListColumn": "nested list columns have no flat SQL equivalent",
     "Table.SplitColumn": "splitter functions are not supported yet",
@@ -65,7 +64,8 @@ TABLE_FUNCS = {
     "Table.SelectRows", "Table.SelectColumns", "Table.RemoveColumns", "Table.RenameColumns",
     "Table.TransformColumnTypes", "Table.TransformColumns", "Table.AddColumn", "Table.Group",
     "Table.Sort", "Table.FirstN", "Table.Distinct", "Table.Buffer", "Table.NestedJoin",
-    "Table.ReplaceValue", "Table.Combine", "Table.ReorderColumns",
+    "Table.ReplaceValue", "Table.Combine", "Table.ReorderColumns", "Table.Unpivot",
+    "Table.UnpivotOtherColumns",
 }
 
 # Warning attached to every appended step: the two languages line columns up differently.
@@ -142,8 +142,9 @@ class _Nav:
 
 
 class _Converter:
-    def __init__(self, name: str):
+    def __init__(self, name: str, lookup: ColumnLookup | None = None):
         self.q = ir.Query(name=name)
+        self.lookup = lookup
         self.aliases: dict[str, str] = {}
         self.bindings: dict[str, m.Binding] = {}
         self.connection_step: str | None = None
@@ -487,6 +488,46 @@ class _Converter:
         if twice is not None:
             raise Unsupported(f"lists the column {twice} twice")
         self.add(b.name, ir.ReorderColumns(columns), src)
+        return 1
+
+    def step_Unpivot(self, b, args, bindings, i):
+        src = self.table_input(args[0])
+        if len(args) != 4:
+            raise Unsupported("expected Table.Unpivot(table, columns, attribute column, value column)")
+        columns = self.text_list(args[1])
+        if not columns:
+            raise Unsupported("unpivots no columns")
+        twice = next((c for c in columns if columns.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        attribute, value = self.text(args[2]), self.text(args[3])
+        if attribute == value:
+            raise Unsupported(f"names the attribute and the value column both {attribute}")
+        self.add(b.name, ir.Unpivot(columns, attribute, value), src)
+        return 1
+
+    def step_UnpivotOtherColumns(self, b, args, bindings, i):
+        src = self.table_input(args[0])
+        if len(args) != 4:
+            raise Unsupported("expected Table.UnpivotOtherColumns(table, columns, attribute column, value column)")
+        keep = self.text_list(args[1])
+        twice = next((c for c in keep if keep.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        attribute, value = self.text(args[2]), self.text(args[3])
+        if attribute == value:
+            raise Unsupported(f"names the attribute and the value column both {attribute}")
+        cols = step_columns(self.q, src, self.lookup)
+        if not cols.complete:
+            raise Unsupported("'unpivot other columns' needs every column of its input, and pbt can't see "
+                              f"them for {src}; SQL's UNPIVOT has to list the columns it unpivots")
+        missing = next((c for c in keep if c not in cols.names), None)
+        if missing is not None:
+            raise Unsupported(f"keeps the column {missing}, which {src} doesn't have")
+        columns = [c for c in cols.names if c not in keep]
+        if not columns:
+            raise Unsupported("keeps every column, so there's nothing to unpivot")
+        self.add(b.name, ir.Unpivot(columns, attribute, value, keep=[c for c in cols.names if c in keep]), src)
         return 1
 
     def step_RenameColumns(self, b, args, bindings, i):
@@ -837,8 +878,12 @@ class _Converter:
         raise Unsupported(f"function {fname or node.func.raw} has no SQL translation yet")
 
 
-def m_to_ir(src: str, name: str = "Query") -> ir.Query:
-    """Convert M source text to a plan. Parse errors become a single flag."""
+def m_to_ir(src: str, name: str = "Query", lookup: ColumnLookup | None = None) -> ir.Query:
+    """Convert M source text to a plan. Parse errors become a single flag.
+
+    ``lookup`` gives the columns of other queries in the model, which
+    Table.UnpivotOtherColumns needs when it reads one.
+    """
     try:
         tree = parse(src)
     except MParseError as exc:
@@ -846,4 +891,4 @@ def m_to_ir(src: str, name: str = "Query") -> ir.Query:
         q.flags.append(ir.Flag("(parse)", f"pbt couldn't parse this M: {exc}"))
         q.tail = ir.RawTail(after="", bindings=[], body=src.strip())
         return q
-    return _Converter(name).convert(tree)
+    return _Converter(name, lookup).convert(tree)

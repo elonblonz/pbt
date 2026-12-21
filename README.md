@@ -39,6 +39,7 @@ pbt convert query.m              # M   -> SQL (flags go to stderr)
 pbt convert query.m --to pyspark # M   -> PySpark
 pbt convert query.sql            # SQL -> M
 pbt convert query.sql --model MyReport.SemanticModel   # look up other queries' columns, for joins
+pbt convert query.m --model MyReport.SemanticModel     # ...and for unpivoting the other columns of a query
 ```
 
 Example `import` output:
@@ -210,9 +211,10 @@ gold_orders      = gold_Schema{[Id = "orders", ItemKind = "Table"]}[Data],
 | Merge queries + expand (inner, left, right, full, left anti) | `JOIN` |
 | Sort, Keep top rows, Remove duplicates | `ORDER BY`, `LIMIT`, `DISTINCT` |
 | Append queries (`Table.Combine`) | `UNION ALL` (`UNION` becomes append + remove duplicates) |
+| Unpivot (`Table.Unpivot`, `Table.UnpivotOtherColumns`) | `UNPIVOT (Value FOR Attribute IN (a, b))` |
 | Text, number and date functions; `??`; `List.Contains` | `UPPER`, `SUBSTRING`, `ROUND`/`BROUND`, `COALESCE`, `IN`, … |
 
-Things pbt **flags** (with the reason) include fill down/up, index columns, pivot/unpivot, "All Rows" groupings, removing duplicates on selected columns, custom functions, parameters inside expressions, web/API calls and window functions.
+Things pbt **flags** (with the reason) include fill down/up, index columns, pivot, unpivot-other-columns on a table pbt can't see, "All Rows" groupings, removing duplicates on selected columns, custom functions, parameters inside expressions, web/API calls and window functions.
 
 ### Semantics pbt handles for you
 
@@ -224,13 +226,17 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 - **Reordering:** `Table.ReorderColumns` leaves the columns it doesn't list where they are; the listed ones swap into the places they held. When pbt can see every column (after a Choose Columns step, say, or reading another query at `pbt build`), the SQL lists them all in Power Query's final order, with a `-- pbt:reorder <step>` line so `pbt build` writes `Table.ReorderColumns` again. Otherwise it writes `SELECT a, b, * EXCEPT (a, b)`, which keeps every column. Going the other way, `SELECT a, b, * EXCEPT (a, b)` becomes `Table.ReorderColumns`, listing every column when pbt can see them. The PySpark view adds a small `reorder_columns` helper that matches M exactly.
 - **Appending:** `Table.Combine` lines columns up by name and fills missing ones with null; SQL `UNION ALL` lines them up by position. pbt writes `UNION ALL` and adds a `-- pbt:warning` so you check that every input has the same columns in the same order. In hand-written SQL, branches that list their columns must use the same names in the same order (or write `UNION ALL BY NAME`), otherwise pbt refuses rather than build M that pairs the wrong columns. The PySpark view uses `unionByName(..., allowMissingColumns=True)`, which matches M exactly.
 
+- **Unpivoting:** `Table.Unpivot` and Spark's `UNPIVOT` both leave out null values (Spark's default is `EXCLUDE NULLS`) and put the attribute and value columns after the columns they keep. `UNPIVOT INCLUDE NULLS`, several value columns, and `IN (Jan AS January)` are refused, as Power Query can't do them in one step; rename the column first instead. The PySpark view uses `DataFrame.unpivot` and filters out nulls to match.
+- **Unpivot other columns** (what Desktop's *Unpivot Columns* writes) unpivots every column it doesn't keep, so the SQL has to list them. pbt can when it sees every column going in: after a Choose Columns or Group By step, or when the step reads another query in the model (its steps, then the TMDL column list). A `-- pbt:unpivot-others <step> keep {…}` line then makes `pbt build` write `Table.UnpivotOtherColumns` again. If the input later gains a column the `UNPIVOT` doesn't list, `pbt check` reports the query as stale and `pbt build` writes `Table.Unpivot` with the listed columns, which is what the SQL says, and warns. On a database table pbt can't see, the step stays as raw M.
+
 ### Known differences
 
 - In SQL, renamed or retyped columns move to the end of the column list. In M they stay in place. This doesn't affect the model.
 - An `ORDER BY` in a CTE isn't guaranteed to carry through later CTEs in Spark. In M, sort order is preserved.
 - `SELECT * EXCEPT (Amount), CAST(Amount AS BIGINT) AS Amount, Amount * 2 AS Doubled` changes the type first, so `Doubled` uses the converted `Amount`. SQL would use the original.
 - When pbt can't see every column (a database table, say), `SELECT a, b, * EXCEPT (a, b)` puts `a` and `b` first, while `Table.ReorderColumns` only swaps them among their own places. The two agree when the list names every column, as Power Query writes it. Moving a single column to the front this way does nothing in M, and `pbt build` warns about it. Column order doesn't affect the model.
-- Unpivot-other-columns doesn't use the model's column lists yet, so it stays as raw M.
+- Spark's `UNPIVOT` needs the unpivoted columns to have a common type and errors when it can't find one; Power Query's value column can mix types. If the columns' types differ, change them first.
+- Unpivot other columns straight from a database table stays as raw M: pbt can't see the table's columns, and the model only keeps the query's final columns.
 
 ## Azure DevOps
 
@@ -277,6 +283,5 @@ The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
 - PySpark → M (read PySpark DataFrame chains back in)
 - Window functions ⇄ index columns / fill down, given an ordering column
-- Use the TMDL column lists for unpivot
 - Column-level lineage and a fold linter
 - External Tools button for Power BI Desktop

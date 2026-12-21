@@ -124,6 +124,14 @@ def _step(op: ir.Op, t: Table, done: dict[str, Table]) -> Table:
         t.need(op.columns)
         order = ir.reorder(t.columns, op.columns)
         return Table(order, [{c: r[c] for c in order} for r in t.rows])
+    if isinstance(op, ir.Unpivot):
+        if op.keep is not None:  # Table.UnpivotOtherColumns works out the columns at each refresh
+            t.need(op.keep)
+            op = ir.Unpivot([c for c in t.columns if c not in op.keep], op.attribute, op.value)
+        t.need(op.columns)
+        rows = [{**{c: r[c] for c in t.columns if c not in op.columns}, op.attribute: c, op.value: r[c]}
+                for r in t.rows for c in op.columns if r[c] is not None]
+        return Table(ir.unpivot(t.columns, op), rows)
     if isinstance(op, ir.RenameColumns):
         t.need(a for a, _ in op.pairs)
         new = dict(op.pairs)

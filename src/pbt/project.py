@@ -40,8 +40,8 @@ class Result:
     detail: list[str] = field(default_factory=list)
 
 
-def convert_m(text: str, name: str, lang: str = "sql") -> tuple[str, ir.Query]:
-    q = m_to_ir(strip_generated_header(text), name)
+def convert_m(text: str, name: str, lang: str = "sql", lookup: ColumnLookup | None = None) -> tuple[str, ir.Query]:
+    q = m_to_ir(strip_generated_header(text), name, lookup)
     out = emit_sql.emit(q) if lang == "sql" else emit_pyspark.emit(q)
     return out, q
 
@@ -55,13 +55,14 @@ def import_model(model: Path, out_dir: Path, lang: str = "sql", force: bool = Fa
     blocks = model_blocks(model)
     out_dir.mkdir(parents=True, exist_ok=True)
     ext = ".sql" if lang == "sql" else ".py"
+    lookup = ModelColumns(model)
     results = []
     for b in blocks:
         name = query_name(b, blocks)
         if b.is_parameter or not b.text.strip():
             results.append(Result(name, "skipped", ["parameter or empty expression"]))
             continue
-        code, q = convert_m(b.text, name, lang)
+        code, q = convert_m(b.text, name, lang, lookup)
         target = out_dir / (safe_filename(name) + ext)
         if target.exists() and not force:
             results.append(Result(name, "skipped", [f"{target} already exists (use --force to overwrite)"]))

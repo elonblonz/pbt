@@ -286,6 +286,29 @@ class Combine(Op):
 
 
 @dataclass
+class Unpivot(Op):
+    """Turn columns into attribute/value rows (M ``Table.Unpivot``, Spark ``UNPIVOT``).
+
+    Each row becomes one row per listed column whose value isn't null: the
+    other columns, then ``attribute`` (the column's name) and ``value``. Both
+    languages drop nulls (Spark's default is ``EXCLUDE NULLS``) and put the two
+    new columns after the ones they keep.
+    """
+
+    columns: list[str]
+    attribute: str
+    value: str
+    # Set for M's Table.UnpivotOtherColumns: the columns it keeps. ``columns`` are
+    # then the others, as pbt saw them; M works them out again at each refresh.
+    keep: list[str] | None = None
+
+
+def unpivot(columns: list[str], op: Unpivot) -> list[str]:
+    """The columns an unpivot returns when its input has ``columns``."""
+    return [c for c in columns if c not in op.columns] + [op.attribute, op.value]
+
+
+@dataclass
 class Step:
     name: str
     op: Op

@@ -29,6 +29,8 @@ _NO_SCHEMAS = re.compile(r"^--\s*pbt:lakehouse\s+no-schemas\s*$", re.M)
 _STEP = re.compile(r'^--\s*pbt:step\s+(?:#"(?P<quoted>(?:[^"]|"")*)"|(?P<bare>\S+))\s*=\s*(?P<ref>.+?)\s*$', re.M)
 _VIEW = re.compile(r"^--\s*pbt:view\s+(?P<name>.+?)\s*$", re.M)
 _REORDER = re.compile(r"^--\s*pbt:reorder\s+(?P<name>.+?)\s*$", re.M)
+_UNPIVOT_OTHERS = re.compile(r"^--\s*pbt:unpivot-others\s+(?P<name>.+?)(?:\s+keep\s+\{(?P<keep>.*)\})?\s*$", re.M)
+_M_TEXT = re.compile(r'"((?:[^"]|"")*)"')
 _QUERY_NAME = re.compile(r"^--\s*pbt: query (?P<q>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")", re.M)
 
 SQL_TYPES = {
@@ -84,6 +86,11 @@ class _Compiler:
         self.no_schemas = bool(_NO_SCHEMAS.search(sql)) and ir.is_lakehouse(self.q.connection)
         self.views = {mt.group("name") for mt in _VIEW.finditer(sql)}
         self.reorders = {mt.group("name") for mt in _REORDER.finditer(sql)}
+        # Step name -> the columns it kept when imported (None when the line doesn't say).
+        self.unpivot_others = {
+            mt.group("name"): None if mt.group("keep") is None
+            else [t.replace('""', '"') for t in _M_TEXT.findall(mt.group("keep"))]
+            for mt in _UNPIVOT_OTHERS.finditer(sql)}
         for mt in _SOURCE_BLOCK.finditer(sql):
             bindings, _ = _parse_let(_unindent(mt.group("body")))
             self.preludes[mt.group("name").strip()] = bindings
@@ -183,6 +190,7 @@ class _Compiler:
             out = self.q.tail.after
         self.q.output = out
         self.mark_reorders()
+        self.mark_unpivot_others()
         if self.q.tail:
             self.add_tail_tables()
         return self.q
@@ -195,6 +203,33 @@ class _Compiler:
                 if cols.complete and sorted(cols.names) == sorted(s.op.columns):
                     s.op = ir.ReorderColumns(s.op.columns)
 
+    def mark_unpivot_others(self) -> None:
+        """A CTE named in ``-- pbt:unpivot-others`` that is an UNPIVOT becomes Table.UnpivotOtherColumns.
+
+        That unpivots whatever the input has besides the kept columns, so it is
+        only written when pbt can see the input's columns and they are still the
+        kept ones plus the ones the UNPIVOT lists. Otherwise the build writes
+        Table.Unpivot with the listed columns, which is what the SQL says, and warns.
+        """
+        for s in self.q.steps:
+            if s.name not in self.unpivot_others or not isinstance(s.op, ir.Unpivot) or s.name not in self.ctes.values():
+                continue
+            cols = step_columns(self.q, s.input, self.lookup)
+            others = [c for c in cols.names if c not in s.op.columns]
+            imported = self.unpivot_others[s.name]
+            if cols.complete and others and (imported is None or sorted(others) == sorted(imported)):
+                s.op.keep = others
+                continue
+            if not cols.complete:
+                why = "pbt can't see every column it reads"
+            else:
+                new = [c for c in others if c not in imported]
+                why = (f"its input now also has {', '.join(new)}, which the UNPIVOT doesn't list" if new
+                       else f"its input no longer has {', '.join(c for c in imported if c not in others)}")
+            self.q.warnings.append(
+                f"{s.name}: {why}, so pbt wrote Table.Unpivot with the columns the UNPIVOT lists rather than "
+                "Table.UnpivotOtherColumns; add any column that should be unpivoted to the list")
+
     @staticmethod
     def _is_untranslated_placeholder(tree: exp.Expression) -> bool:
         if not isinstance(tree, exp.Select) or tree.args.get("from") or tree.args.get("from_"):
@@ -205,7 +240,56 @@ class _Compiler:
 
     # ------------------------------------------------------------ sources
     def source(self, node: exp.Expression) -> tuple[str, str]:
-        """Resolve a FROM/JOIN item to (step name, alias)."""
+        """Resolve a FROM/JOIN item, with any UNPIVOT after it, to (step name, alias)."""
+        step, alias = self.source_table(node)
+        for pivot in node.args.get("pivots") or []:
+            step = self.compile_unpivot(pivot, step)
+            if pivot.alias:
+                alias = pivot.alias
+        return step, alias
+
+    def compile_unpivot(self, pivot: exp.Pivot, cur: str) -> str:
+        """``UNPIVOT (value FOR attribute IN (a, b))`` -> Table.Unpivot."""
+        if not pivot.args.get("unpivot"):
+            raise Unsupported("PIVOT is not supported yet; it depends on the values in the data")
+        if pivot.args.get("include_nulls"):
+            raise Unsupported("UNPIVOT INCLUDE NULLS: Power Query's unpivot always leaves out null values; "
+                              "drop INCLUDE NULLS, or replace the nulls before unpivoting")
+        values, fields = pivot.expressions, pivot.args.get("fields") or []
+        # Older sqlglot parses the value column as a Column, newer as an Identifier.
+        if len(values) != 1 or not isinstance(values[0], (exp.Identifier, exp.Column)) or len(fields) != 1:
+            raise Unsupported("UNPIVOT into several value columns is not supported; Power Query unpivots "
+                              "into one attribute and one value column")
+        value, attribute = values[0].name, fields[0].this.name
+        columns = []
+        for item in fields[0].expressions:
+            if isinstance(item, exp.PivotAlias):
+                raise Unsupported(f"UNPIVOT … IN ({item.sql(dialect='databricks')}): Power Query names each "
+                                  "attribute after its column; rename the column before the UNPIVOT instead")
+            if not isinstance(item, exp.Column):
+                raise Unsupported(f"UNPIVOT … IN ({item.sql(dialect='databricks')}): expected column names")
+            if item.name in columns:
+                raise Unsupported(f"UNPIVOT lists the column {item.name} twice")
+            columns.append(item.name)
+        if attribute == value:
+            raise Unsupported(f"UNPIVOT names the attribute and the value column both {attribute}")
+        cols = step_columns(self.q, cur, self.lookup)
+        if cols.complete:
+            missing = [c for c in columns if c not in cols.names]
+            if missing:
+                raise Unsupported(f"UNPIVOT … IN: there is no column {missing[0]} to unpivot")
+            clash = next((c for c in (attribute, value) if c in cols.names and c not in columns), None)
+            if clash is not None:
+                raise Unsupported(f"UNPIVOT: the table already has a column {clash}; name the new column "
+                                  "differently, or remove the old one first")
+        else:
+            gone = next((c for c in columns if c in cols.gone), None)
+            if gone is not None:
+                raise Unsupported(f"UNPIVOT … IN: the column {gone} was removed or renamed before this")
+        return self.new_step("Unpivoted Columns", ir.Unpivot(columns, attribute, value), cur)
+
+    def source_table(self, node: exp.Expression) -> tuple[str, str]:
+        """Resolve a FROM/JOIN table or subquery to (step name, alias)."""
         if isinstance(node, exp.Subquery):
             step = self.compile_select(node.this, None)
             return step, node.alias or step

@@ -32,7 +32,8 @@ def convert(
     to: str = typer.Option(None, "--to", help="sql | pyspark | m (default: sql for M input, m for SQL input)."),
     name: str = typer.Option(None, "--name", help="Query name (default: the file name)."),
     model: Path = typer.Option(None, "--model", help="A *.SemanticModel folder to look up other queries' columns in "
-                                                     "(for SELECT * across a join)."),
+                                                     "(for SELECT * across a join, or "
+                                                     "unpivoting the other columns of another query)."),
 ) -> None:
     """Convert one query file and print the result."""
     text = file.read_text(encoding="utf-8")
@@ -52,7 +53,7 @@ def convert(
     lang = to or "sql"
     if lang not in ("sql", "pyspark"):
         raise typer.BadParameter("M input can be converted to sql or pyspark")
-    out, q = convert_m(text, qname, lang)
+    out, q = convert_m(text, qname, lang, ModelColumns(model) if model else None)
     typer.echo(out, nl=False)
     for f in q.flags:
         typer.echo(f"◐ {f}", err=True)

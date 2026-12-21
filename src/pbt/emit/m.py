@@ -371,6 +371,10 @@ class _Emitter:
             self.bind(name, f"Table.FirstN({src}, {op.count})")
         elif isinstance(op, ir.Distinct):
             self.bind(name, f"Table.Distinct({src})")
+        elif isinstance(op, ir.Unpivot):
+            func = "Table.Unpivot" if op.keep is None else "Table.UnpivotOtherColumns"
+            cols = m_list([m_text(c) for c in (op.columns if op.keep is None else op.keep)])
+            self.bind(name, f"{func}({src}, {cols}, {m_text(op.attribute)}, {m_text(op.value)})")
         elif isinstance(op, ir.Combine):
             tables = m_list([src] + [m_ident(o) for o in op.others])
             self.bind(name, f"Table.Combine({tables})")
