@@ -37,8 +37,6 @@ UNSUPPORTED_REASONS = {
     "Table.FillDown": "fill down depends on row order; SQL needs an explicit ordering column "
                       "(LAST_VALUE(col, true) OVER (ORDER BY ...))",
     "Table.FillUp": "fill up depends on row order; SQL needs an explicit ordering column",
-    "Table.AddIndexColumn": "index numbers depend on the current row order; SQL needs "
-                            "ROW_NUMBER() OVER (ORDER BY <column>)",
     "Table.Pivot": "pivoting depends on the values in the data; not supported yet",
     "Table.ExpandRecordColumn": "nested record columns have no flat SQL equivalent",
     "Table.ExpandListColumn": "nested list columns have no flat SQL equivalent",
@@ -65,8 +63,11 @@ TABLE_FUNCS = {
     "Table.TransformColumnTypes", "Table.TransformColumns", "Table.AddColumn", "Table.Group",
     "Table.Sort", "Table.FirstN", "Table.Distinct", "Table.Buffer", "Table.NestedJoin",
     "Table.ReplaceValue", "Table.Combine", "Table.ReorderColumns", "Table.Unpivot",
-    "Table.UnpivotOtherColumns",
+    "Table.UnpivotOtherColumns", "Table.AddIndexColumn",
 }
+
+INDEX_REASON = ("index numbers depend on the current row order; pbt converts an index column straight after "
+                "a Sort step (to ROW_NUMBER() OVER (ORDER BY ...)), so sort the rows first")
 
 # Warning attached to every appended step: the two languages line columns up differently.
 COMBINE_WARNING = ("Table.Combine matches columns by name; SQL UNION ALL matches them by position, "
@@ -651,6 +652,35 @@ class _Converter:
                 raise Unsupported("custom sort comparers are not supported")
         self.add(b.name, ir.Sort(keys), src)
         return 1
+
+    def step_AddIndexColumn(self, b, args, bindings, i):
+        if not 2 <= len(args) <= 5:
+            raise Unsupported("expected Table.AddIndexColumn(table, name, start, increment, type)")
+        src = self.table_input(args[0])
+        sort = self.q.step(src).op
+        if not isinstance(sort, ir.Sort):
+            raise Unsupported(f"Table.AddIndexColumn: {INDEX_REASON}")
+        name = self.text(args[1])
+        start = self.whole_number(args[2], "start", 0) if len(args) > 2 else 0
+        increment = self.whole_number(args[3], "increment", 1) if len(args) > 3 else 1
+        if increment == 0:
+            raise Unsupported("an index that goes up by 0 gives every row the same number; add a column instead")
+        typ = self.m_type(args[4]) if len(args) > 4 else None
+        if typ is not None and typ not in ir.INDEX_TYPES:
+            raise Unsupported(f"an index column of type {args[4].raw} is not supported; index numbers are whole numbers")
+        self.add(b.name, ir.AddIndex(name, list(sort.keys), start, increment, typ), src)
+        return 1
+
+    def whole_number(self, node: m.Node, what: str, default: int) -> int:
+        """A literal whole number argument, or ``default`` for null."""
+        sign = 1
+        if isinstance(node, m.Unary) and node.op in ("-", "+"):
+            sign, node = (-1 if node.op == "-" else 1), node.operand
+        if isinstance(node, m.Literal) and node.kind == "null" and sign == 1:
+            return default
+        if isinstance(node, m.Literal) and node.kind == "number" and isinstance(node.value, int):
+            return sign * node.value
+        raise Unsupported(f"the index {what} must be a whole number, not {node.raw}")
 
     def step_FirstN(self, b, args, bindings, i):
         src = self.table_input(args[0])

@@ -112,6 +112,25 @@ AGG = {"sum": "F.sum", "avg": "F.avg", "min": "F.min", "max": "F.max", "count": 
        "count_distinct": "F.countDistinct"}
 
 
+def index_column(op: ir.AddIndex) -> str:
+    """Table.AddIndexColumn after a sort: row_number() over that order, from ``start`` by ``increment``.
+
+    A window without partitionBy runs on one partition, as numbering every row in order must.
+    """
+    keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.order)
+    value = f"F.row_number().over(Window.orderBy({keys}))"
+    if op.increment != 1:
+        value = f"({value} - 1) * {op.increment}"
+        offset = op.start
+    else:
+        offset = op.start - 1
+    if offset:
+        value += f" {'+' if offset > 0 else '-'} {abs(offset)}"
+    if op.type not in (None, "int"):
+        value = f"({value}).cast({SPARK_TYPES[op.type]!r})"
+    return value
+
+
 # Written once at the top of a script that reorders columns: Table.ReorderColumns exactly.
 REORDER_HELPER = [
     "def reorder_columns(df, order):",
@@ -133,6 +152,8 @@ def emit(q: ir.Query) -> str:
         out.append(f"# pbt:warning {' '.join(w.split())}")
     if q.flags or q.warnings:
         out.append("")
+    if any(isinstance(s.op, ir.AddIndex) for s in q.steps):
+        out[1:2] = ["from pyspark.sql import Window, functions as F"]
     if any(isinstance(s.op, ir.ReorderColumns) for s in q.steps):
         out += REORDER_HELPER
     for step in q.steps:
@@ -176,6 +197,8 @@ def emit(q: ir.Query) -> str:
         elif isinstance(op, ir.Sort):
             keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.keys)
             line = f"{src}.orderBy({keys})"
+        elif isinstance(op, ir.AddIndex):
+            line = f"{src}.withColumn({op.name!r}, {index_column(op)})"
         elif isinstance(op, ir.Limit):
             line = f"{src}.limit({op.count})"
         elif isinstance(op, ir.Distinct):

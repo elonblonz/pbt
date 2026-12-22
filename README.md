@@ -210,11 +210,12 @@ gold_orders      = gold_Schema{[Id = "orders", ItemKind = "Table"]}[Data],
 | Group by: Sum, Average, Min, Max, Count rows, Count distinct | `GROUP BY` + aggregates |
 | Merge queries + expand (inner, left, right, full, left anti) | `JOIN` |
 | Sort, Keep top rows, Remove duplicates | `ORDER BY`, `LIMIT`, `DISTINCT` |
+| Index column straight after a sort (`Table.AddIndexColumn`) | `ROW_NUMBER() OVER (ORDER BY …)` |
 | Append queries (`Table.Combine`) | `UNION ALL` (`UNION` becomes append + remove duplicates) |
 | Unpivot (`Table.Unpivot`, `Table.UnpivotOtherColumns`) | `UNPIVOT (Value FOR Attribute IN (a, b))` |
 | Text, number and date functions; `??`; `List.Contains` | `UPPER`, `SUBSTRING`, `ROUND`/`BROUND`, `COALESCE`, `IN`, … |
 
-Things pbt **flags** (with the reason) include fill down/up, index columns, pivot, unpivot-other-columns on a table pbt can't see, "All Rows" groupings, removing duplicates on selected columns, custom functions, parameters inside expressions, web/API calls and window functions.
+Things pbt **flags** (with the reason) include fill down/up, index columns that don't come straight after a sort, pivot, unpivot-other-columns on a table pbt can't see, "All Rows" groupings, removing duplicates on selected columns, custom functions, parameters inside expressions, web/API calls and window functions other than `ROW_NUMBER()`.
 
 ### Semantics pbt handles for you
 
@@ -227,6 +228,7 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 - **Appending:** `Table.Combine` lines columns up by name and fills missing ones with null; SQL `UNION ALL` lines them up by position. pbt writes `UNION ALL` and adds a `-- pbt:warning` so you check that every input has the same columns in the same order. In hand-written SQL, branches that list their columns must use the same names in the same order (or write `UNION ALL BY NAME`), otherwise pbt refuses rather than build M that pairs the wrong columns. The PySpark view uses `unionByName(..., allowMissingColumns=True)`, which matches M exactly.
 
 - **Unpivoting:** `Table.Unpivot` and Spark's `UNPIVOT` both leave out null values (Spark's default is `EXCLUDE NULLS`) and put the attribute and value columns after the columns they keep. `UNPIVOT INCLUDE NULLS`, several value columns, and `IN (Jan AS January)` are refused, as Power Query can't do them in one step; rename the column first instead. The PySpark view uses `DataFrame.unpivot` and filters out nulls to match.
+- **Index columns:** Power Query numbers rows in the order they arrive, so pbt converts *Add Index Column* when the step before it is a sort. `Table.Sort` by Sales descending, then `Table.AddIndexColumn(…, "Rank", 1, 1, Int64.Type)`, becomes `ROW_NUMBER() OVER (ORDER BY Sales DESC) AS Rank`. Other starts and increments become arithmetic: *From 0* is `ROW_NUMBER() OVER (…) - 1`, and starting at 100 going up by 10 is `(ROW_NUMBER() OVER (…) - 1) * 10 + 100`. Going the other way, `ROW_NUMBER() OVER (ORDER BY …)` in a `SELECT` list (with or without that arithmetic) becomes a sort and an index column, typed `Int64.Type`, or the type of a `CAST` around it. An index without a column type, which older versions of Desktop wrote, gets a `-- pbt:untyped-index <step>` line so `pbt build` writes it without one again. `PARTITION BY`, `RANK()`, other window functions, a window in `WHERE` or `QUALIFY`, and `ROW_NUMBER()` in a `SELECT` with `GROUP BY` are refused with a hint (number the rows in a CTE, then filter or group in the next one). Both languages sort nulls first going up and last going down, so `NULLS FIRST` / `NULLS LAST` the other way round are refused. On a database table pbt can't see, the index is added under a temporary name and renamed, as for computed columns above. The PySpark view uses `F.row_number().over(Window.orderBy(…))`.
 - **Unpivot other columns** (what Desktop's *Unpivot Columns* writes) unpivots every column it doesn't keep, so the SQL has to list them. pbt can when it sees every column going in: after a Choose Columns or Group By step, or when the step reads another query in the model (its steps, then the TMDL column list). A `-- pbt:unpivot-others <step> keep {…}` line then makes `pbt build` write `Table.UnpivotOtherColumns` again. If the input later gains a column the `UNPIVOT` doesn't list, `pbt check` reports the query as stale and `pbt build` writes `Table.Unpivot` with the listed columns, which is what the SQL says, and warns. On a database table pbt can't see, the step stays as raw M.
 
 ### Known differences
@@ -236,6 +238,7 @@ Things pbt **flags** (with the reason) include fill down/up, index columns, pivo
 - `SELECT * EXCEPT (Amount), CAST(Amount AS BIGINT) AS Amount, Amount * 2 AS Doubled` changes the type first, so `Doubled` uses the converted `Amount`. SQL would use the original.
 - When pbt can't see every column (a database table, say), `SELECT a, b, * EXCEPT (a, b)` puts `a` and `b` first, while `Table.ReorderColumns` only swaps them among their own places. The two agree when the list names every column, as Power Query writes it. Moving a single column to the front this way does nothing in M, and `pbt build` warns about it. Column order doesn't affect the model.
 - Spark's `UNPIVOT` needs the unpivoted columns to have a common type and errors when it can't find one; Power Query's value column can mix types. If the columns' types differ, change them first.
+- When rows tie on every sort column, which of them gets which index number isn't fixed in either language: Spark's `ROW_NUMBER()` picks, and Power Query keeps the order the rows arrived in, which a database doesn't promise. Add a column that's unique (an ID) as the last sort column to make the numbers repeatable.
 - Unpivot other columns straight from a database table stays as raw M: pbt can't see the table's columns, and the model only keeps the query's final columns.
 
 ## Azure DevOps

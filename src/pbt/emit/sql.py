@@ -107,6 +107,25 @@ def aggregate(a: ir.Aggregate) -> str:
     return f"{body} AS {ident(a.name)}"
 
 
+def index_value(op: ir.AddIndex) -> str:
+    """``ROW_NUMBER() OVER (ORDER BY …)``, shifted and scaled to the index's start and increment.
+
+    An Int64.Type index is plain ROW_NUMBER(); other number types get a CAST.
+    """
+    keys = ", ".join(ident(c) + (" DESC" if d else "") for c, d in op.order)
+    value = f"ROW_NUMBER() OVER (ORDER BY {keys})"
+    if op.increment != 1:
+        value = f"({value} - 1) * {op.increment}"
+        offset = op.start
+    else:
+        offset = op.start - 1
+    if offset:
+        value += f" {'+' if offset > 0 else '-'} {abs(offset)}"
+    if op.type not in (None, "int"):
+        value = f"CAST({value} AS {SQL_TYPES[op.type]})"
+    return value
+
+
 def full_reorder(q: ir.Query, step: ir.Step) -> list[str] | None:
     """Every column a reorder step returns, in order, when pbt can see them all.
 
@@ -185,6 +204,8 @@ class _Emitter:
         if isinstance(op, ir.Sort):
             keys = ", ".join(ident(c) + (" DESC" if d else "") for c, d in op.keys)
             return f"SELECT * FROM {src} ORDER BY {keys}"
+        if isinstance(op, ir.AddIndex):
+            return f"SELECT *, {index_value(op)} AS {ident(op.name)} FROM {src}"
         if isinstance(op, ir.Limit):
             return f"SELECT * FROM {src} LIMIT {op.count}"
         if isinstance(op, ir.Distinct):
@@ -224,6 +245,8 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
     for s in q.steps:
         if isinstance(s.op, ir.ReorderColumns) and full_reorder(q, s) is not None:
             out.append(f"-- pbt:reorder {s.name}")
+        if isinstance(s.op, ir.AddIndex) and s.op.type is None:
+            out.append(f"-- pbt:untyped-index {s.name}")
         if isinstance(s.op, ir.Unpivot) and s.op.keep is not None:
             keep = ", ".join(m_text(c) for c in s.op.keep)
             out.append(f"-- pbt:unpivot-others {s.name} keep {{{keep}}}")

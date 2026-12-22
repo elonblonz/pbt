@@ -29,6 +29,7 @@ _NO_SCHEMAS = re.compile(r"^--\s*pbt:lakehouse\s+no-schemas\s*$", re.M)
 _STEP = re.compile(r'^--\s*pbt:step\s+(?:#"(?P<quoted>(?:[^"]|"")*)"|(?P<bare>\S+))\s*=\s*(?P<ref>.+?)\s*$', re.M)
 _VIEW = re.compile(r"^--\s*pbt:view\s+(?P<name>.+?)\s*$", re.M)
 _REORDER = re.compile(r"^--\s*pbt:reorder\s+(?P<name>.+?)\s*$", re.M)
+_UNTYPED_INDEX = re.compile(r"^--\s*pbt:untyped-index\s+(?P<name>.+?)\s*$", re.M)
 _UNPIVOT_OTHERS = re.compile(r"^--\s*pbt:unpivot-others\s+(?P<name>.+?)(?:\s+keep\s+\{(?P<keep>.*)\})?\s*$", re.M)
 _M_TEXT = re.compile(r'"((?:[^"]|"")*)"')
 _QUERY_NAME = re.compile(r"^--\s*pbt: query (?P<q>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")", re.M)
@@ -86,6 +87,7 @@ class _Compiler:
         self.no_schemas = bool(_NO_SCHEMAS.search(sql)) and ir.is_lakehouse(self.q.connection)
         self.views = {mt.group("name") for mt in _VIEW.finditer(sql)}
         self.reorders = {mt.group("name") for mt in _REORDER.finditer(sql)}
+        self.untyped_indexes = {mt.group("name") for mt in _UNTYPED_INDEX.finditer(sql)}
         # Step name -> the columns it kept when imported (None when the line doesn't say).
         self.unpivot_others = {
             mt.group("name"): None if mt.group("keep") is None
@@ -191,6 +193,7 @@ class _Compiler:
         self.q.output = out
         self.mark_reorders()
         self.mark_unpivot_others()
+        self.mark_untyped_indexes()
         if self.q.tail:
             self.add_tail_tables()
         return self.q
@@ -202,6 +205,13 @@ class _Compiler:
                 cols = step_columns(self.q, s.input, self.lookup)
                 if cols.complete and sorted(cols.names) == sorted(s.op.columns):
                     s.op = ir.ReorderColumns(s.op.columns)
+
+    def mark_untyped_indexes(self) -> None:
+        """A plain ROW_NUMBER() CTE named in ``-- pbt:untyped-index`` builds an index without a column type."""
+        for s in self.q.steps:
+            if s.name in self.untyped_indexes and isinstance(s.op, ir.AddIndex) and s.op.type == "int" \
+                    and s.name in self.ctes.values():
+                s.op.type = None
 
     def mark_unpivot_others(self) -> None:
         """A CTE named in ``-- pbt:unpivot-others`` that is an UNPIVOT becomes Table.UnpivotOtherColumns.
@@ -356,11 +366,10 @@ class _Compiler:
         for key in ("windows", "qualify", "laterals", "pivots", "offset"):
             if sel.args.get(key):
                 raise Unsupported(f"{key.upper()} is not supported yet")
-        if any(sel.find_all(exp.Window)):
-            raise Unsupported("window functions (OVER ...) are not supported yet")
         from_ = sel.args.get("from") or sel.args.get("from_")
         if from_ is None:
             raise Unsupported("a SELECT without FROM is not supported")
+        self.check_windows(sel)
         first_new = len(self.q.steps)
         cur, left_alias = self.source(from_.this)
         scope = _Scope(left_alias, _stars(sel))
@@ -429,6 +438,11 @@ class _Compiler:
 
         projection = self.q.steps[index:]
         del self.q.steps[index:]
+        # An index sorts the rows its own way, so the ORDER BY sorts them after the last one.
+        last = max((k for k, s in enumerate(projection) if isinstance(s.op, ir.AddIndex)), default=None)
+        if last is not None:
+            self.q.steps.extend(projection[:last + 1])
+            source, projection = projection[last].name, projection[last + 1:]
         name = self.new_step("Sorted Rows", ir.Sort(self.sort_keys(order, input_name)), source)
         for step in projection:
             if step.input == source:
@@ -671,6 +685,53 @@ class _Compiler:
                 scope.same_name[new] = scope.same_as[(ralias, c.name)]
         return columns
 
+    # ------------------------------------------------------------ windows
+    @staticmethod
+    def check_windows(sel: exp.Select) -> None:
+        """Window functions this SELECT can turn into index columns: ROW_NUMBER() OVER (ORDER BY columns)."""
+        for w in sel.find_all(exp.Window):
+            owner = w.parent
+            while owner is not None and not isinstance(owner, exp.Select):
+                owner = owner.parent
+            if owner is not sel:
+                continue  # a subquery's, checked when it's compiled
+            text = w.sql(dialect="databricks")
+            if not isinstance(w.this, exp.RowNumber):
+                raise Unsupported(f"{text}: only ROW_NUMBER() OVER (ORDER BY …) is supported so far "
+                                  "(it becomes an index column)")
+            if w.args.get("partition_by"):
+                raise Unsupported(f"{text}: numbering rows within groups (PARTITION BY) is not supported yet")
+            if w.args.get("spec"):
+                raise Unsupported(f"{text}: ROW_NUMBER() doesn't take a window frame")
+            order = w.args.get("order")
+            if order is None or not order.expressions:
+                raise Unsupported(f"{text}: without ORDER BY the numbers depend on row order; "
+                                  "say which column to number the rows by")
+            for o in order.expressions:
+                if not isinstance(o.this, exp.Column) or isinstance(o.this.this, exp.Star):
+                    raise Unsupported(f"{text}: order by columns only; compute "
+                                      f"{o.this.sql(dialect='databricks')} in an earlier CTE")
+                nulls_first = o.args.get("nulls_first")
+                if nulls_first is not None and bool(nulls_first) == bool(o.args.get("desc")):
+                    raise Unsupported(f"{text}: Power Query sorts nulls first going up and last going down; "
+                                      "leave out NULLS FIRST / NULLS LAST")
+            if not any(p is w or _inside(w, p) for p in sel.expressions):
+                raise Unsupported(f"{text}: window functions only work in the SELECT list; to filter or sort on "
+                                  "the row number, number the rows in a CTE and use the column in the next one")
+            if sel.args.get("group") is not None or any(p.find(exp.AggFunc) for p in sel.expressions):
+                raise Unsupported(f"{text} in a SELECT with GROUP BY or aggregates: number the grouped rows "
+                                  "in a later CTE")
+
+    def add_indexes(self, cur: str, indexes: list[tuple[str, ir.AddIndex]]) -> str:
+        """Sort, then Table.AddIndexColumn, for each ROW_NUMBER() (no new sort when ``cur`` already is that one)."""
+        for name, index in indexes:
+            before = self.q.step(cur).op
+            if not (isinstance(before, ir.Sort) and before.keys == index.order):
+                cur = self.new_step("Sorted Rows", ir.Sort(list(index.order)), cur)
+            index.name = name
+            cur = self.new_step("Added Index", index, cur)
+        return cur
+
     def compile_projection(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, "_Output"]:
         items: list[tuple[str, exp.Expression]] = []
         for p in sel.expressions:
@@ -693,7 +754,7 @@ class _Compiler:
         left = step_columns(self.q, cur, self.lookup)
         inputs = set().union(*reads, {scope.name(c) for c in where.find_all(exp.Column)} if where else (),
                              left.names)
-        casts, replaces, adds, selected, renames = [], [], [], [], []
+        casts, replaces, adds, selected, renames, indexes = [], [], [], [], [], []
         labels: dict[str, str] = {}  # temporary column -> the step name it's added under
         output = _Output(names=[name for name, _ in items])
         for i, (name, node) in enumerate(items):
@@ -707,6 +768,15 @@ class _Compiler:
             e = self.expr(node, scope)
             if not isinstance(node, exp.Column):
                 output.computed.add(name)
+            index = _index(e)
+            if index is not None:
+                # Added under a temporary name when the input has, or may have, a column called that.
+                plain = name not in inputs and (left.complete or name in left.gone)
+                indexes.append((name if plain else f"__pbt_{name}", index))
+                if not plain:
+                    renames.append((f"__pbt_{name}", name))
+                selected.append(indexes[-1][0])
+                continue
             temp = self.temporary_source(e, name, i, reads, scope) if name not in inputs else None
             if temp is not None:
                 # UPPER(c.Name) AS Name, with c.Name expanded under a temporary name: change it in place.
@@ -742,6 +812,7 @@ class _Compiler:
                 selected.append(tmp)
                 continue
             selected.append(name)
+        cur = self.add_indexes(cur, indexes)
         if casts:
             cur = self.new_step("Changed Type", ir.ChangeTypes(casts), cur)
         if replaces:
@@ -802,7 +873,7 @@ class _Compiler:
         items = self.star_items(items, returned, scope)
         # Columns to drop at the end: the EXCEPT list, and joined columns that only WHERE, ON... needed.
         remaining = scope.left_excepts() + [n for n, out in scope.expanded.items() if out is None]
-        casts, replaces, adds = [], [], []
+        casts, replaces, adds, indexes = [], [], [], []
         renames = [(n, out) for n, out in scope.expanded.items() if out not in (None, n)]
         output.moved.update(renames)
         plain = [(name, scope.name(node)) for name, node in items if isinstance(node, exp.Column)]
@@ -822,6 +893,14 @@ class _Compiler:
             else:
                 output.computed.add(name)
             e = self.expr(node, scope)
+            index = _index(e)
+            if index is not None:
+                if name in excepted:  # * EXCEPT (Rank), ROW_NUMBER() … AS Rank
+                    indexes.append((f"__pbt_{name}", index))
+                    renames.append((f"__pbt_{name}", name))
+                else:
+                    indexes.append((name, index))
+                continue
             if name not in excepted:
                 adds.append((name, e))
             elif isinstance(e, ir.Cast) and e.operand == ir.Col(name) and all(src != name for _, src in plain):
@@ -834,6 +913,7 @@ class _Compiler:
             else:  # other items still need the original, so swap the new one in at the end
                 adds.append((f"__pbt_{name}", e))
                 renames.append((f"__pbt_{name}", name))
+        cur = self.add_indexes(cur, indexes)
         if casts:
             cur = self.new_step("Changed Type", ir.ChangeTypes(casts), cur)
         if replaces:
@@ -984,6 +1064,9 @@ class _Compiler:
             raise Unsupported(f"HAVING {key}: only aggregates that are also in the SELECT list are supported")
         if isinstance(node, exp.Paren):
             return self.expr(node.this, scope)
+        if isinstance(node, exp.Window):  # shape checked by check_windows
+            return _RowNumber(tuple((scope.name(o.this), bool(o.args.get("desc")))
+                                    for o in node.args["order"].expressions))
         if isinstance(node, exp.Column):
             if isinstance(node.this, exp.Star):
                 raise Unsupported("* is not allowed here")
@@ -1253,6 +1336,67 @@ def _sql_type(dt: exp.DataType) -> str:
     if name in SQL_TYPES:
         return SQL_TYPES[name]
     raise Unsupported(f"type {dt.sql(dialect='databricks')} is not supported yet")
+
+
+@dataclass(frozen=True)
+class _RowNumber(ir.Expr):
+    """ROW_NUMBER() OVER (ORDER BY …), on its way to becoming an index column (never left in a plan)."""
+
+    order: tuple[tuple[str, bool], ...]
+
+
+def _index(e: ir.Expr) -> ir.AddIndex | None:
+    """The index column a SELECT item stands for, or None when it has no ROW_NUMBER().
+
+    ``ROW_NUMBER() OVER (…) - 1``, ``(ROW_NUMBER() OVER (…) - 1) * 10 + 100`` and a CAST
+    to a number type around them give the start and increment Power Query asks for.
+    """
+    if not _has_row_number(e):
+        return None
+    typ = "int"
+    if isinstance(e, ir.Cast):
+        typ, e = e.type, e.operand
+        if typ not in ir.INDEX_TYPES:
+            raise Unsupported(f"CAST(ROW_NUMBER() … AS {typ}): an index column holds whole numbers; "
+                              "convert it in a later CTE")
+    linear = _linear(e)
+    if linear is None or linear[0] == 0:
+        raise Unsupported("ROW_NUMBER() can only be used on its own, or with + - * and whole numbers "
+                          "(e.g. ROW_NUMBER() OVER (…) - 1); compute anything else from it in a later CTE")
+    a, b, order = linear
+    return ir.AddIndex("", list(order), start=a + b, increment=a, type=typ)
+
+
+def _linear(e: ir.Expr) -> tuple[int, int, tuple | None] | None:
+    """``e`` as a * ROW_NUMBER() + b with whole numbers a and b, or None when it isn't that."""
+    if isinstance(e, _RowNumber):
+        return 1, 0, e.order
+    if isinstance(e, ir.Lit) and e.kind == "number" and isinstance(e.value, int):
+        return 0, e.value, None
+    if isinstance(e, ir.Call) and e.name == "neg":
+        inner = _linear(e.args[0])
+        return None if inner is None else (-inner[0], -inner[1], inner[2])
+    if not (isinstance(e, ir.BinOp) and e.op in ("+", "-", "*")):
+        return None
+    left, right = _linear(e.left), _linear(e.right)
+    if left is None or right is None or (left[2] is not None and right[2] is not None):
+        return None  # two ROW_NUMBER()s in one expression
+    order = left[2] or right[2]
+    if e.op == "+":
+        return left[0] + right[0], left[1] + right[1], order
+    if e.op == "-":
+        return left[0] - right[0], left[1] - right[1], order
+    if left[2] is None:
+        left, right = right, left
+    return left[0] * right[1], left[1] * right[1], order  # right is a constant
+
+
+def _has_row_number(e: object) -> bool:
+    if isinstance(e, _RowNumber):
+        return True
+    if isinstance(e, tuple):
+        return any(_has_row_number(x) for x in e)
+    return isinstance(e, ir.Expr) and any(_has_row_number(v) for v in vars(e).values())
 
 
 def _declared(e: ir.Expr) -> str | None:

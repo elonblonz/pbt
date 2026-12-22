@@ -51,7 +51,7 @@ def step_columns(q: ir.Query, step_name: str, lookup: ColumnLookup | None = None
         return Columns([*op.keys, *(a.name for a in op.aggregates)], complete=True)
 
     cols = step_columns(q, step.input, lookup)
-    if isinstance(op, ir.AddColumn):
+    if isinstance(op, (ir.AddColumn, ir.AddIndex)):
         cols.add(op.name)
     elif isinstance(op, ir.RemoveColumns):
         cols.remove(*op.columns)

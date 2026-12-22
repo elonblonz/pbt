@@ -142,6 +142,10 @@ def _step(op: ir.Op, t: Table, done: dict[str, Table]) -> Table:
         for c, desc in reversed(op.keys):
             rows.sort(key=lambda r: (r[c] is not None, r[c]), reverse=desc)
         return Table(t.columns, rows)
+    if isinstance(op, ir.AddIndex):  # numbers the rows in the order they arrive, as M does
+        t.need(c for c, _ in op.order)
+        return Table([*t.columns, op.name],
+                     [{**r, op.name: op.start + i * op.increment} for i, r in enumerate(t.rows)])
     if isinstance(op, ir.Limit):
         return Table(t.columns, t.rows[:op.count])
     if isinstance(op, ir.Distinct):

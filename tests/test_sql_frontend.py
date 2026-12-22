@@ -70,7 +70,9 @@ def test_missing_connection_is_explained():
 
 
 @pytest.mark.parametrize("sql, reason", [
-    ("SELECT a, ROW_NUMBER() OVER (ORDER BY b) AS rn FROM t", "window"),
+    # ROW_NUMBER() OVER (ORDER BY b) now becomes an index column (tests/test_index.py);
+    # other window functions are still refused.
+    ("SELECT a, SUM(b) OVER (ORDER BY a) AS running FROM t", "only ROW_NUMBER()"),
     ("SELECT * FROM a EXCEPT SELECT * FROM b", "EXCEPT"),
     ("SELECT * FROM a JOIN b ON a.k = b.k", "doesn't know b's columns"),
     ("SELECT a FROM t WHERE a = NULL", "IS NULL"),

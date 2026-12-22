@@ -309,6 +309,28 @@ def unpivot(columns: list[str], op: Unpivot) -> list[str]:
 
 
 @dataclass
+class AddIndex(Op):
+    """Number the rows in sort order (M ``Table.AddIndexColumn`` straight after
+    ``Table.Sort``, SQL ``ROW_NUMBER() OVER (ORDER BY …)``).
+
+    The step's input is always a ``Sort`` by ``order``: M numbers rows in the
+    order they arrive, so the plan keeps the sort that fixes it. The first row
+    gets ``start``, and each next row ``increment`` more. ``type`` is the
+    declared column type; None when the M declares none.
+    """
+
+    name: str
+    order: list[tuple[str, bool]]  # (column, descending), as the Sort before it
+    start: int = 1
+    increment: int = 1
+    type: str | None = "int"
+
+
+# Column types an index column may declare: the numbers are whole numbers.
+INDEX_TYPES = ("int", "number", "decimal")
+
+
+@dataclass
 class Step:
     name: str
     op: Op

@@ -367,6 +367,12 @@ class _Emitter:
         elif isinstance(op, ir.Sort):
             keys = ["{" + f"{m_text(c)}, {'Order.Descending' if d else 'Order.Ascending'}" + "}" for c, d in op.keys]
             self.bind(name, f"Table.Sort({src}, {m_list(keys)})")
+        elif isinstance(op, ir.AddIndex):
+            before = self.q.step(step.input).op
+            if not (isinstance(before, ir.Sort) and before.keys == op.order):
+                raise ValueError(f"{name}: an index column must come straight after the Sort step it numbers")
+            typ = f", {M_TYPES[op.type]}" if op.type else ""
+            self.bind(name, f"Table.AddIndexColumn({src}, {m_text(op.name)}, {op.start}, {op.increment}{typ})")
         elif isinstance(op, ir.Limit):
             self.bind(name, f"Table.FirstN({src}, {op.count})")
         elif isinstance(op, ir.Distinct):

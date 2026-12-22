@@ -115,8 +115,21 @@ the top unchecked item and follows your notes.
 
 ## Window functions (given an ordering column)
 
-- [ ] **Index column after a sort ⇄ `ROW_NUMBER() OVER (ORDER BY …)`**
-      (`Table.AddIndexColumn` straight after `Table.Sort`).
+- [x] **Index column after a sort ⇄ `ROW_NUMBER() OVER (ORDER BY …)`**
+      (`Table.AddIndexColumn` straight after `Table.Sort`, or after a dropped `Table.Buffer` of one).
+      Start and increment become arithmetic (`ROW_NUMBER() OVER (…) - 1`, `(… - 1) * 10 + 100`), and
+      hand-written forms like those come back as the start and increment. `Int64.Type` is plain
+      `ROW_NUMBER()`; other number types are a `CAST`; an index with no type gets a
+      `-- pbt:untyped-index <step>` line so the build doesn't add one. Hand-written `ROW_NUMBER()` in a
+      `SELECT` list becomes Sort + Add Index (on a table pbt can't see, under a temporary name, as for
+      computed columns); `ORDER BY` an unselected column sorts after the index. Refused with a hint:
+      `PARTITION BY`, `RANK()` and other window functions, windows in `WHERE`/`QUALIFY`/grouped SELECTs,
+      non-default `NULLS FIRST/LAST`, `ORDER BY` an expression, and arithmetic other than `+ - *` by
+      whole numbers. Before, *every* `OVER (…)` was refused, and every Desktop index column stopped
+      translation there.
+      *To check (Lewis):* the `Int64.Type` shape (`Table.AddIndexColumn(#"Sorted Rows", "Index", 1, 1,
+      Int64.Type)`) is what current Desktop writes, from memory. Also unchecked: that Table.Sort puts
+      nulls first going up, as Spark does; pbt assumes so. If a Desktop query shows otherwise, say so here.
 - [ ] **Fill down ⇄ `LAST_VALUE(col, true) OVER (ORDER BY …)`** when the
       preceding step sorts by a column; fill up via `FIRST_VALUE … FOLLOWING`.
 - [ ] **Remove duplicates on selected columns ⇄ `ROW_NUMBER() … QUALIFY = 1`**
