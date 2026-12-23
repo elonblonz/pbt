@@ -131,6 +131,25 @@ def index_column(op: ir.AddIndex) -> str:
     return value
 
 
+def fill_window(op: ir.FillDown) -> str:
+    """The rows Table.FillDown (FillUp) looks at for each row: those up to it (from it), in sort order."""
+    keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.order)
+    if op.up:
+        return f"Window.orderBy({keys}).rowsBetween(Window.currentRow, Window.unboundedFollowing)"
+    return f"Window.orderBy({keys}).rowsBetween(Window.unboundedPreceding, Window.currentRow)"
+
+
+def fill_columns(op: ir.FillDown, window: str) -> str:
+    """The last (first) value that isn't null in ``window``, for each filled column.
+
+    ``withColumns`` works every column out from the input, as the SQL does, so filling a sort
+    column doesn't change the order the others are filled in.
+    """
+    func = "F.first" if op.up else "F.last"
+    items = ", ".join(f"{c!r}: {func}({c!r}, ignorenulls=True).over({window})" for c in op.columns)
+    return f".withColumns({{{items}}})"
+
+
 # Written once at the top of a script that reorders columns: Table.ReorderColumns exactly.
 REORDER_HELPER = [
     "def reorder_columns(df, order):",
@@ -152,7 +171,7 @@ def emit(q: ir.Query) -> str:
         out.append(f"# pbt:warning {' '.join(w.split())}")
     if q.flags or q.warnings:
         out.append("")
-    if any(isinstance(s.op, ir.AddIndex) for s in q.steps):
+    if any(isinstance(s.op, (ir.AddIndex, ir.FillDown)) for s in q.steps):
         out[1:2] = ["from pyspark.sql import Window, functions as F"]
     if any(isinstance(s.op, ir.ReorderColumns) for s in q.steps):
         out += REORDER_HELPER
@@ -199,6 +218,10 @@ def emit(q: ir.Query) -> str:
             line = f"{src}.orderBy({keys})"
         elif isinstance(op, ir.AddIndex):
             line = f"{src}.withColumn({op.name!r}, {index_column(op)})"
+        elif isinstance(op, ir.FillDown):
+            window = var(f"{step.name}\0window", names)  # a name of its own, which no step can take
+            out.append(f"{window} = {fill_window(op)}")
+            line = src + fill_columns(op, window)
         elif isinstance(op, ir.Limit):
             line = f"{src}.limit({op.count})"
         elif isinstance(op, ir.Distinct):

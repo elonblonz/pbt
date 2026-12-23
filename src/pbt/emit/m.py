@@ -373,6 +373,11 @@ class _Emitter:
                 raise ValueError(f"{name}: an index column must come straight after the Sort step it numbers")
             typ = f", {M_TYPES[op.type]}" if op.type else ""
             self.bind(name, f"Table.AddIndexColumn({src}, {m_text(op.name)}, {op.start}, {op.increment}{typ})")
+        elif isinstance(op, ir.FillDown):
+            if ir.row_order(self.q, step.input) != op.order:
+                raise ValueError(f"{name}: a fill step must come straight after the Sort step whose order it fills in")
+            func = "Table.FillUp" if op.up else "Table.FillDown"
+            self.bind(name, f"{func}({src}, {m_list([m_text(c) for c in op.columns])})")
         elif isinstance(op, ir.Limit):
             self.bind(name, f"Table.FirstN({src}, {op.count})")
         elif isinstance(op, ir.Distinct):

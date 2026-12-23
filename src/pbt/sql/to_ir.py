@@ -384,7 +384,7 @@ class _Compiler:
             cur = self.new_step("Filtered Rows", ir.Filter(self.expr(where.this, scope)), cur)
 
         group = sel.args.get("group")
-        has_agg = any(p.find(exp.AggFunc) for p in sel.expressions)
+        has_agg = any(_has_aggregate(p) for p in sel.expressions)
         grouped = group is not None or has_agg
         projected_from, first_projection = cur, len(self.q.steps)
         if grouped:
@@ -438,8 +438,9 @@ class _Compiler:
 
         projection = self.q.steps[index:]
         del self.q.steps[index:]
-        # An index sorts the rows its own way, so the ORDER BY sorts them after the last one.
-        last = max((k for k, s in enumerate(projection) if isinstance(s.op, ir.AddIndex)), default=None)
+        # An index or a fill sorts the rows its own way, so the ORDER BY sorts them after the last one.
+        last = max((k for k, s in enumerate(projection) if isinstance(s.op, (ir.AddIndex, ir.FillDown))),
+                   default=None)
         if last is not None:
             self.q.steps.extend(projection[:last + 1])
             source, projection = projection[last].name, projection[last + 1:]
@@ -688,7 +689,12 @@ class _Compiler:
     # ------------------------------------------------------------ windows
     @staticmethod
     def check_windows(sel: exp.Select) -> None:
-        """Window functions this SELECT can turn into index columns: ROW_NUMBER() OVER (ORDER BY columns)."""
+        """Window functions this SELECT can turn into Power Query steps.
+
+        ``ROW_NUMBER() OVER (ORDER BY columns)`` becomes an index column, and
+        ``LAST_VALUE(c) IGNORE NULLS`` / ``FIRST_VALUE(c) IGNORE NULLS`` over the frame
+        that ends (starts) at the current row become fill down (fill up).
+        """
         for w in sel.find_all(exp.Window):
             owner = w.parent
             while owner is not None and not isinstance(owner, exp.Select):
@@ -696,17 +702,24 @@ class _Compiler:
             if owner is not sel:
                 continue  # a subquery's, checked when it's compiled
             text = w.sql(dialect="databricks")
-            if not isinstance(w.this, exp.RowNumber):
-                raise Unsupported(f"{text}: only ROW_NUMBER() OVER (ORDER BY …) is supported so far "
-                                  "(it becomes an index column)")
+            fill = _fill_function(w)
+            if fill is not None:
+                _check_fill(w, text, *fill)
+                what, step = "filling", "fill"
+            elif isinstance(w.this, exp.RowNumber):
+                if w.args.get("spec"):
+                    raise Unsupported(f"{text}: ROW_NUMBER() doesn't take a window frame")
+                what, step = "numbering rows", "number the rows"
+            else:
+                raise Unsupported(f"{text}: only ROW_NUMBER() OVER (ORDER BY …), which becomes an index column, and "
+                                  "LAST_VALUE / FIRST_VALUE(col) IGNORE NULLS, which become fill down / up, "
+                                  "are supported so far")
             if w.args.get("partition_by"):
-                raise Unsupported(f"{text}: numbering rows within groups (PARTITION BY) is not supported yet")
-            if w.args.get("spec"):
-                raise Unsupported(f"{text}: ROW_NUMBER() doesn't take a window frame")
+                raise Unsupported(f"{text}: {what} within groups (PARTITION BY) is not supported yet")
             order = w.args.get("order")
             if order is None or not order.expressions:
-                raise Unsupported(f"{text}: without ORDER BY the numbers depend on row order; "
-                                  "say which column to number the rows by")
+                raise Unsupported(f"{text}: without ORDER BY the result depends on row order; "
+                                  "say which column to order the rows by")
             for o in order.expressions:
                 if not isinstance(o.this, exp.Column) or isinstance(o.this.this, exp.Star):
                     raise Unsupported(f"{text}: order by columns only; compute "
@@ -717,10 +730,9 @@ class _Compiler:
                                       "leave out NULLS FIRST / NULLS LAST")
             if not any(p is w or _inside(w, p) for p in sel.expressions):
                 raise Unsupported(f"{text}: window functions only work in the SELECT list; to filter or sort on "
-                                  "the row number, number the rows in a CTE and use the column in the next one")
-            if sel.args.get("group") is not None or any(p.find(exp.AggFunc) for p in sel.expressions):
-                raise Unsupported(f"{text} in a SELECT with GROUP BY or aggregates: number the grouped rows "
-                                  "in a later CTE")
+                                  f"the result, {step} in a CTE and use the column in the next one")
+            if sel.args.get("group") is not None or any(_has_aggregate(p) for p in sel.expressions):
+                raise Unsupported(f"{text} in a SELECT with GROUP BY or aggregates: {step} in a later CTE")
 
     def add_indexes(self, cur: str, indexes: list[tuple[str, ir.AddIndex]]) -> str:
         """Sort, then Table.AddIndexColumn, for each ROW_NUMBER() (no new sort when ``cur`` already is that one)."""
@@ -731,6 +743,43 @@ class _Compiler:
             index.name = name
             cur = self.new_step("Added Index", index, cur)
         return cur
+
+    def add_fills(self, cur: str, fills: "list[_Fill]") -> str:
+        """Sort, then Table.FillDown / FillUp, for each order the fills use (no new sort when ``cur`` has it).
+
+        Fills that share an order and a direction become one step, as Desktop writes them.
+        Every window reads the rows as they came in, so a later fill step can't sort by a
+        column an earlier one filled.
+        """
+        groups: list[ir.FillDown] = []
+        for f in fills:
+            g = next((g for g in groups if g.order == list(f.order) and g.up == f.up), None)
+            if g is None:
+                groups.append(ir.FillDown([f.column], list(f.order), f.up))
+            else:
+                g.columns.append(f.column)
+        filled: set[str] = set()
+        for g in groups:
+            clash = next((c for c, _ in g.order if c in filled), None)
+            if clash is not None:
+                raise Unsupported(f"one window fills {clash} and another orders by it; Power Query fills in steps, "
+                                  f"so the second would see the filled {clash}. Fill {clash} in a later CTE")
+            filled.update(g.columns)
+            if ir.row_order(self.q, cur) != g.order:
+                cur = self.new_step("Sorted Rows", ir.Sort(list(g.order)), cur)
+            cur = self.new_step("Filled Up" if g.up else "Filled Down", g, cur)
+        return cur
+
+    @staticmethod
+    def fill_item(fill: "_Fill", name: str, i: int, reads, scope: "_Scope") -> None:
+        """Refuse a fill that Power Query's in-place Table.FillDown can't give as written."""
+        if fill.column != name and scope.temporary.get(fill.column) != name:
+            raise Unsupported(f"{name}: Power Query fills a column in place, so the filled column has to keep its "
+                              f"name ({'FIRST' if fill.up else 'LAST'}_VALUE({fill.column}) … AS {fill.column}); "
+                              "copy or rename it in another CTE")
+        if any(fill.column in r for j, r in enumerate(reads) if j != i):
+            raise Unsupported(f"other columns in this SELECT read {name} before it's filled, but Power Query fills "
+                              "it in place first; fill it in a CTE of its own")
 
     def compile_projection(self, sel: exp.Select, cur: str, scope: "_Scope") -> tuple[str, "_Output"]:
         items: list[tuple[str, exp.Expression]] = []
@@ -750,11 +799,12 @@ class _Compiler:
 
         # What each item reads, to tell when an alias is also the name of an input column.
         reads = [{scope.name(c) for c in node.find_all(exp.Column)} for _, node in items]
+        values = [{scope.name(c) for c in _value_columns(node)} for _, node in items]  # not ORDER BY in OVER (…)
         where = sel.args.get("where")
         left = step_columns(self.q, cur, self.lookup)
         inputs = set().union(*reads, {scope.name(c) for c in where.find_all(exp.Column)} if where else (),
                              left.names)
-        casts, replaces, adds, selected, renames, indexes = [], [], [], [], [], []
+        casts, replaces, adds, selected, renames, indexes, fills = [], [], [], [], [], [], []
         labels: dict[str, str] = {}  # temporary column -> the step name it's added under
         output = _Output(names=[name for name, _ in items])
         for i, (name, node) in enumerate(items):
@@ -776,6 +826,14 @@ class _Compiler:
                 if not plain:
                     renames.append((f"__pbt_{name}", name))
                 selected.append(indexes[-1][0])
+                continue
+            fill = _fill(e)
+            if fill is not None:
+                self.fill_item(fill, name, i, values, scope)
+                fills.append(fill)
+                selected.append(fill.column)
+                if fill.column != name:  # a joined column expanded under a temporary name
+                    renames.append((fill.column, name))
                 continue
             temp = self.temporary_source(e, name, i, reads, scope) if name not in inputs else None
             if temp is not None:
@@ -813,6 +871,7 @@ class _Compiler:
                 continue
             selected.append(name)
         cur = self.add_indexes(cur, indexes)
+        cur = self.add_fills(cur, fills)
         if casts:
             cur = self.new_step("Changed Type", ir.ChangeTypes(casts), cur)
         if replaces:
@@ -873,13 +932,14 @@ class _Compiler:
         items = self.star_items(items, returned, scope)
         # Columns to drop at the end: the EXCEPT list, and joined columns that only WHERE, ON... needed.
         remaining = scope.left_excepts() + [n for n, out in scope.expanded.items() if out is None]
-        casts, replaces, adds, indexes = [], [], [], []
+        casts, replaces, adds, indexes, fills = [], [], [], [], []
         renames = [(n, out) for n, out in scope.expanded.items() if out not in (None, n)]
         output.moved.update(renames)
         plain = [(name, scope.name(node)) for name, node in items if isinstance(node, exp.Column)]
         remaining = [c for c in remaining if (c, c) not in plain]  # * EXCEPT (x), x
         excepted = set(remaining)
         reads = [{scope.name(c) for c in node.find_all(exp.Column)} for _, node in items]
+        values = [{scope.name(c) for c in _value_columns(node)} for _, node in items]  # not ORDER BY in OVER (…)
         for i, (name, node) in enumerate(items):
             if isinstance(node, exp.Column):
                 src = scope.name(node)
@@ -901,6 +961,17 @@ class _Compiler:
                 else:
                     indexes.append((name, index))
                 continue
+            fill = _fill(e)
+            if fill is not None:
+                self.fill_item(fill, name, i, values, scope)
+                if fill.column != name:
+                    raise Unsupported(f"{name}: next to a *, fill a joined column in a later CTE")
+                if fill.column not in excepted:
+                    raise Unsupported(f"the * already returns {name}, so filling it here would add a second one; "
+                                      f"leave it out with * EXCEPT ({name})")
+                remaining.remove(fill.column)
+                fills.append(fill)
+                continue
             if name not in excepted:
                 adds.append((name, e))
             elif isinstance(e, ir.Cast) and e.operand == ir.Col(name) and all(src != name for _, src in plain):
@@ -914,6 +985,7 @@ class _Compiler:
                 adds.append((f"__pbt_{name}", e))
                 renames.append((f"__pbt_{name}", name))
         cur = self.add_indexes(cur, indexes)
+        cur = self.add_fills(cur, fills)
         if casts:
             cur = self.new_step("Changed Type", ir.ChangeTypes(casts), cur)
         if replaces:
@@ -1065,8 +1137,11 @@ class _Compiler:
         if isinstance(node, exp.Paren):
             return self.expr(node.this, scope)
         if isinstance(node, exp.Window):  # shape checked by check_windows
-            return _RowNumber(tuple((scope.name(o.this), bool(o.args.get("desc")))
-                                    for o in node.args["order"].expressions))
+            order = tuple((scope.name(o.this), bool(o.args.get("desc"))) for o in node.args["order"].expressions)
+            fill = _fill_function(node)
+            if fill is not None:
+                return _Fill(scope.name(fill[0]), order, fill[1])
+            return _RowNumber(order)
         if isinstance(node, exp.Column):
             if isinstance(node.this, exp.Star):
                 raise Unsupported("* is not allowed here")
@@ -1389,6 +1464,84 @@ def _linear(e: ir.Expr) -> tuple[int, int, tuple | None] | None:
     if left[2] is None:
         left, right = right, left
     return left[0] * right[1], left[1] * right[1], order  # right is a constant
+
+
+@dataclass(frozen=True)
+class _Fill(ir.Expr):
+    """LAST_VALUE / FIRST_VALUE(column) IGNORE NULLS OVER (…), on its way to becoming a fill step."""
+
+    column: str
+    order: tuple[tuple[str, bool], ...]
+    up: bool
+
+
+# Window functions that fill: the function -> whether it fills up (takes the next value) or down.
+_FILL_FUNCTIONS = {exp.LastValue: False, exp.Last: False, exp.FirstValue: True, exp.First: True}
+
+_FILL_FRAMES = {
+    False: ("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW", ("UNBOUNDED", "PRECEDING", ("CURRENT ROW", None), None)),
+    True: ("ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING", ("CURRENT ROW", None, ("UNBOUNDED",), "FOLLOWING")),
+}
+
+
+def _fill_function(w: exp.Window) -> tuple[exp.Expression, bool] | None:
+    """(what it fills, whether it fills up) for LAST_VALUE / FIRST_VALUE / LAST / FIRST (…) OVER, else None."""
+    func = w.this.this if isinstance(w.this, (exp.IgnoreNulls, exp.RespectNulls)) else w.this
+    up = _FILL_FUNCTIONS.get(type(func))
+    return None if up is None else (func.this, up)
+
+
+def _check_fill(w: exp.Window, text: str, column: exp.Expression, up: bool) -> None:
+    """Only the one shape that means fill down (or up): IGNORE NULLS over the frame that ends (starts) here."""
+    func = "FIRST_VALUE" if up else "LAST_VALUE"
+    what = "fill up" if up else "fill down"
+    frame, (start, start_side, ends, end_side) = _FILL_FRAMES[up]
+    if not isinstance(column, exp.Column) or isinstance(column.this, exp.Star):
+        raise Unsupported(f"{text}: {what} works on a column; compute {column.sql(dialect='databricks')} "
+                          "in an earlier CTE")
+    if not isinstance(w.this, exp.IgnoreNulls):
+        raise Unsupported(f"{text}: without IGNORE NULLS this is {column.name} unchanged (or a null); "
+                          f"to {what}, write {func}({column.name}) IGNORE NULLS")
+    spec = w.args.get("spec")
+    shape = None if spec is None else (spec.args.get("kind"), spec.args.get("start"), spec.args.get("start_side"),
+                                       spec.args.get("end"), spec.args.get("end_side"))
+    if shape is None or not (shape[0] == "ROWS" and shape[1] == start and shape[2] == start_side
+                             and shape[3] in ends and shape[4] == end_side):
+        raise Unsupported(f"{text}: pbt reads {func}(col) IGNORE NULLS OVER (ORDER BY … {frame}) as {what}; "
+                          "write that frame (without it, rows that tie on the ORDER BY columns change the result)")
+
+
+def _fill(e: ir.Expr) -> _Fill | None:
+    """The fill a SELECT item stands for, or None when it has none. A fill must stand on its own."""
+    if isinstance(e, _Fill):
+        return e
+    if _contains(e, _Fill):
+        raise Unsupported("LAST_VALUE / FIRST_VALUE … IGNORE NULLS becomes a fill step, which changes a column in "
+                          "place; use it on its own (AS the column it fills) and compute from it in a later CTE")
+    return None
+
+
+def _contains(e: object, cls: type) -> bool:
+    if isinstance(e, cls):
+        return True
+    if isinstance(e, tuple):
+        return any(_contains(x, cls) for x in e)
+    return isinstance(e, ir.Expr) and any(_contains(v, cls) for v in vars(e).values())
+
+
+def _has_aggregate(node: exp.Expression) -> bool:
+    """True when ``node`` aggregates rows: an aggregate function that isn't a window's (LAST_VALUE … OVER)."""
+    return any(not isinstance(a.find_ancestor(exp.Window, exp.Select), exp.Window) for a in node.find_all(exp.AggFunc))
+
+
+def _value_columns(node: exp.Expression) -> list[exp.Column]:
+    """The columns ``node`` reads values from: all of them, except those a window only orders by."""
+    out = []
+    for c in node.find_all(exp.Column):
+        o = c.find_ancestor(exp.Order, exp.Window, exp.Select)
+        if not (isinstance(o, exp.Order) and isinstance(o.parent, exp.Window)):
+            out.append(c)
+    return out
 
 
 def _has_row_number(e: object) -> bool:

@@ -331,6 +331,41 @@ INDEX_TYPES = ("int", "number", "decimal")
 
 
 @dataclass
+class FillDown(Op):
+    """Fill nulls from the nearest value above (M ``Table.FillDown``) or below (``up``,
+    ``Table.FillUp``), in sort order.
+
+    SQL: ``LAST_VALUE(c) IGNORE NULLS OVER (ORDER BY … ROWS BETWEEN UNBOUNDED PRECEDING
+    AND CURRENT ROW)``, or ``FIRST_VALUE … ROWS BETWEEN CURRENT ROW AND UNBOUNDED
+    FOLLOWING`` going up. M fills in the order rows arrive, so the step's input is
+    always one whose order is ``order`` (see ``row_order``): a ``Sort`` by it, or an
+    index or fill step straight after one.
+    """
+
+    columns: list[str]
+    order: list[tuple[str, bool]]  # (column, descending), as the Sort before it
+    up: bool = False
+
+
+def row_order(q: "Query", step_name: str) -> list[tuple[str, bool]] | None:
+    """The sort order step ``step_name``'s rows are in, when a step pbt can order by in SQL fixes it.
+
+    That's a Sort, or an index or fill step whose own input is in that order: both
+    keep the rows where they are. A fill that changed a sort column doesn't count,
+    as ordering by that column in SQL would then see the filled values. None for
+    anything else.
+    """
+    op = q.step(step_name).op
+    if isinstance(op, Sort):
+        return list(op.keys)
+    if isinstance(op, AddIndex):
+        return list(op.order)
+    if isinstance(op, FillDown) and not any(c in op.columns for c, _ in op.order):
+        return list(op.order)
+    return None
+
+
+@dataclass
 class Step:
     name: str
     op: Op

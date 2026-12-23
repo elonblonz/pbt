@@ -10,7 +10,7 @@ existing M in .tmdl ──pbt import──▶ queries/*.sql ──you edit──
 ```
 
 - **Every Power Query step becomes one CTE** named after the step, so the SQL reads like the Applied Steps pane, and step names survive the round trip.
-- **Untranslatable steps are flagged with a reason**, for example *"Table.FillDown: fill down depends on row order; SQL needs an explicit ordering column"*. pbt converts everything up to that step and keeps the rest as raw M, attached after the SQL.
+- **Untranslatable steps are flagged with a reason**, for example *"Table.Pivot: pivoting depends on the values in the data; not supported yet"*. pbt converts everything up to that step and keeps the rest as raw M, attached after the SQL.
 - **The generated M is a build output.** `pbt check` fails CI if someone hand-edits it in Desktop, edits the SQL without rebuilding, or changes the columns of a query that a `SELECT *` join uses.
 
 ## Install
@@ -46,7 +46,7 @@ Example `import` output:
 
 ```text
 ◐ Sales Targets  partial
-    Filled Down: Table.FillDown: fill down depends on row order; SQL needs an explicit ordering column (...)
+    Filled Down: Table.FillDown: fill down depends on row order; pbt converts it straight after a Sort step (...)
 ✔ Sales          full
 ✔ Customers      full
 · ServerName     skipped
@@ -211,11 +211,12 @@ gold_orders      = gold_Schema{[Id = "orders", ItemKind = "Table"]}[Data],
 | Merge queries + expand (inner, left, right, full, left anti) | `JOIN` |
 | Sort, Keep top rows, Remove duplicates | `ORDER BY`, `LIMIT`, `DISTINCT` |
 | Index column straight after a sort (`Table.AddIndexColumn`) | `ROW_NUMBER() OVER (ORDER BY …)` |
+| Fill down / up straight after a sort (`Table.FillDown`, `Table.FillUp`) | `LAST_VALUE(c) IGNORE NULLS OVER (ORDER BY … ROWS …)` |
 | Append queries (`Table.Combine`) | `UNION ALL` (`UNION` becomes append + remove duplicates) |
 | Unpivot (`Table.Unpivot`, `Table.UnpivotOtherColumns`) | `UNPIVOT (Value FOR Attribute IN (a, b))` |
 | Text, number and date functions; `??`; `List.Contains` | `UPPER`, `SUBSTRING`, `ROUND`/`BROUND`, `COALESCE`, `IN`, … |
 
-Things pbt **flags** (with the reason) include fill down/up, index columns that don't come straight after a sort, pivot, unpivot-other-columns on a table pbt can't see, "All Rows" groupings, removing duplicates on selected columns, custom functions, parameters inside expressions, web/API calls and window functions other than `ROW_NUMBER()`.
+Things pbt **flags** (with the reason) include fill down/up and index columns that don't come straight after a sort, pivot, unpivot-other-columns on a table pbt can't see, "All Rows" groupings, removing duplicates on selected columns, custom functions, parameters inside expressions, web/API calls and window functions other than `ROW_NUMBER()`, `LAST_VALUE` and `FIRST_VALUE`.
 
 ### Semantics pbt handles for you
 
@@ -229,6 +230,7 @@ Things pbt **flags** (with the reason) include fill down/up, index columns that 
 
 - **Unpivoting:** `Table.Unpivot` and Spark's `UNPIVOT` both leave out null values (Spark's default is `EXCLUDE NULLS`) and put the attribute and value columns after the columns they keep. `UNPIVOT INCLUDE NULLS`, several value columns, and `IN (Jan AS January)` are refused, as Power Query can't do them in one step; rename the column first instead. The PySpark view uses `DataFrame.unpivot` and filters out nulls to match.
 - **Index columns:** Power Query numbers rows in the order they arrive, so pbt converts *Add Index Column* when the step before it is a sort. `Table.Sort` by Sales descending, then `Table.AddIndexColumn(…, "Rank", 1, 1, Int64.Type)`, becomes `ROW_NUMBER() OVER (ORDER BY Sales DESC) AS Rank`. Other starts and increments become arithmetic: *From 0* is `ROW_NUMBER() OVER (…) - 1`, and starting at 100 going up by 10 is `(ROW_NUMBER() OVER (…) - 1) * 10 + 100`. Going the other way, `ROW_NUMBER() OVER (ORDER BY …)` in a `SELECT` list (with or without that arithmetic) becomes a sort and an index column, typed `Int64.Type`, or the type of a `CAST` around it. An index without a column type, which older versions of Desktop wrote, gets a `-- pbt:untyped-index <step>` line so `pbt build` writes it without one again. `PARTITION BY`, `RANK()`, other window functions, a window in `WHERE` or `QUALIFY`, and `ROW_NUMBER()` in a `SELECT` with `GROUP BY` are refused with a hint (number the rows in a CTE, then filter or group in the next one). Both languages sort nulls first going up and last going down, so `NULLS FIRST` / `NULLS LAST` the other way round are refused. On a database table pbt can't see, the index is added under a temporary name and renamed, as for computed columns above. The PySpark view uses `F.row_number().over(Window.orderBy(…))`.
+- **Fill down / up:** Power Query fills in the order rows arrive, so pbt converts *Fill Down* and *Fill Up* when the step before them is a sort (or an index or fill step straight after one). `Table.Sort` by LineNo, then `Table.FillDown(…, {"Dept"})`, becomes `LAST_VALUE(Dept) IGNORE NULLS OVER (ORDER BY LineNo ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS Dept`; fill up is `FIRST_VALUE(…) IGNORE NULLS OVER (ORDER BY … ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)`. Going the other way, those two shapes in a `SELECT` list become a sort and a fill step, and `LAST_VALUE(Dept, true)` and `LAST(Dept) IGNORE NULLS` work too. Fills with the same order share one step, as Desktop writes them. pbt refuses the shapes that would give something else: no `IGNORE NULLS` (that's the column unchanged), the default frame (rows that tie on the `ORDER BY` columns would see each other), `PARTITION BY`, a filled column under a new name (Power Query fills in place, so rename it in the next CTE), and a `SELECT` that also reads the column before it's filled. A fill after a step that filled one of the sort columns stays as raw M, because SQL would order by the filled values. The PySpark view uses `F.last(…, ignorenulls=True)` over a `Window` with the same frame.
 - **Unpivot other columns** (what Desktop's *Unpivot Columns* writes) unpivots every column it doesn't keep, so the SQL has to list them. pbt can when it sees every column going in: after a Choose Columns or Group By step, or when the step reads another query in the model (its steps, then the TMDL column list). A `-- pbt:unpivot-others <step> keep {…}` line then makes `pbt build` write `Table.UnpivotOtherColumns` again. If the input later gains a column the `UNPIVOT` doesn't list, `pbt check` reports the query as stale and `pbt build` writes `Table.Unpivot` with the listed columns, which is what the SQL says, and warns. On a database table pbt can't see, the step stays as raw M.
 
 ### Known differences
@@ -238,7 +240,8 @@ Things pbt **flags** (with the reason) include fill down/up, index columns that 
 - `SELECT * EXCEPT (Amount), CAST(Amount AS BIGINT) AS Amount, Amount * 2 AS Doubled` changes the type first, so `Doubled` uses the converted `Amount`. SQL would use the original.
 - When pbt can't see every column (a database table, say), `SELECT a, b, * EXCEPT (a, b)` puts `a` and `b` first, while `Table.ReorderColumns` only swaps them among their own places. The two agree when the list names every column, as Power Query writes it. Moving a single column to the front this way does nothing in M, and `pbt build` warns about it. Column order doesn't affect the model.
 - Spark's `UNPIVOT` needs the unpivoted columns to have a common type and errors when it can't find one; Power Query's value column can mix types. If the columns' types differ, change them first.
-- When rows tie on every sort column, which of them gets which index number isn't fixed in either language: Spark's `ROW_NUMBER()` picks, and Power Query keeps the order the rows arrived in, which a database doesn't promise. Add a column that's unique (an ID) as the last sort column to make the numbers repeatable.
+- When rows tie on every sort column, which of them gets which index number, or which value fills which row, isn't fixed in either language: Spark picks an order, and Power Query keeps the order the rows arrived in, which a database doesn't promise. Add a column that's unique (an ID or line number) as the last sort column to make the result repeatable.
+- Fill down or up on an Excel or CSV sheet with no sort before it stays as raw M: the sheet's row order is the only order there is, and SQL has no row order to fill in.
 - Unpivot other columns straight from a database table stays as raw M: pbt can't see the table's columns, and the model only keeps the query's final columns.
 
 ## Azure DevOps
@@ -285,6 +288,6 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
 - PySpark → M (read PySpark DataFrame chains back in)
-- Window functions ⇄ index columns / fill down, given an ordering column
+- Remove duplicates on selected columns ⇄ `ROW_NUMBER() … QUALIFY`, given an ordering column
 - Column-level lineage and a fold linter
 - External Tools button for Power BI Desktop

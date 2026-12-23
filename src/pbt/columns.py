@@ -75,6 +75,8 @@ def step_columns(q: ir.Query, step_name: str, lookup: ColumnLookup | None = None
             cols.add(op.attribute, op.value)
     elif isinstance(op, ir.ReplaceColumns):
         cols.add(*(c for c, _ in op.items))
+    elif isinstance(op, ir.FillDown):
+        cols.add(*op.columns)  # a filled column must have been there
     elif isinstance(op, ir.ChangeTypes):
         cols.add(*(c for c, _ in op.pairs))
     elif isinstance(op, ir.Join):

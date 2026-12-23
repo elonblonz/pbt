@@ -130,8 +130,26 @@ the top unchecked item and follows your notes.
       *To check (Lewis):* the `Int64.Type` shape (`Table.AddIndexColumn(#"Sorted Rows", "Index", 1, 1,
       Int64.Type)`) is what current Desktop writes, from memory. Also unchecked: that Table.Sort puts
       nulls first going up, as Spark does; pbt assumes so. If a Desktop query shows otherwise, say so here.
-- [ ] **Fill down ⇄ `LAST_VALUE(col, true) OVER (ORDER BY …)`** when the
-      preceding step sorts by a column; fill up via `FIRST_VALUE … FOLLOWING`.
+- [x] **Fill down / up ⇄ `LAST_VALUE` / `FIRST_VALUE(col) IGNORE NULLS OVER (ORDER BY … ROWS …)`**
+      when the step before is a sort (or an index or fill step straight after one, or a dropped
+      `Table.Buffer` of one). Fill down's frame is `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`,
+      fill up's `ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING`; the explicit `ROWS` frame matters,
+      because the default `RANGE` frame lets rows that tie on the sort columns see each other.
+      Hand-written SQL also accepts `LAST_VALUE(c, true)` and `LAST(c) IGNORE NULLS`; fills with the same
+      order and direction become one step, as Desktop writes them. Refused with a hint: no `IGNORE NULLS`,
+      any other frame, `PARTITION BY`, a fill under a new name or inside an expression, a `SELECT` that also
+      reads the column before it's filled, and two fills where one orders by what the other filled.
+      A fill after a fill of a sort column stays raw M (SQL would order by the filled values).
+      `GROUP BY` detection no longer mistakes `LAST_VALUE … OVER` for an aggregate. PySpark view:
+      `F.last(c, ignorenulls=True)` over a `Window` with the same frame, via `withColumns`.
+      Checked tonight (not in the test suite) by running pbt's SQL in DuckDB through sqlglot and comparing
+      with the M results.
+      *To check (Lewis):* the step names `Filled Down` / `Filled Up` and the shape
+      `Table.FillDown(#"Sorted Rows",{"Dept"})` are what Desktop writes, from memory.
+      *To decide (Lewis):* a step between the sort and the fill (say *Changed Type*, often added
+      automatically) makes the fill stay raw M. Steps that keep row order and don't touch a sort column
+      (filters, type changes, added columns) could be allowed in between; say so here if your queries
+      look like that and the next session will add it.
 - [ ] **Remove duplicates on selected columns ⇄ `ROW_NUMBER() … QUALIFY = 1`**
       after an explicit sort.
 

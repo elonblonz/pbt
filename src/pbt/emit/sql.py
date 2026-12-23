@@ -126,6 +126,16 @@ def index_value(op: ir.AddIndex) -> str:
     return value
 
 
+def fill_value(column: str, op: ir.FillDown) -> str:
+    """The last value that isn't null, up to this row (fill down), or the first from this row on (fill up)."""
+    keys = ", ".join(ident(c) + (" DESC" if d else "") for c, d in op.order)
+    if op.up:
+        return (f"FIRST_VALUE({ident(column)}) IGNORE NULLS OVER (ORDER BY {keys} "
+                "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)")
+    return (f"LAST_VALUE({ident(column)}) IGNORE NULLS OVER (ORDER BY {keys} "
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)")
+
+
 def full_reorder(q: ir.Query, step: ir.Step) -> list[str] | None:
     """Every column a reorder step returns, in order, when pbt can see them all.
 
@@ -206,6 +216,10 @@ class _Emitter:
             return f"SELECT * FROM {src} ORDER BY {keys}"
         if isinstance(op, ir.AddIndex):
             return f"SELECT *, {index_value(op)} AS {ident(op.name)} FROM {src}"
+        if isinstance(op, ir.FillDown):
+            cols = ", ".join(ident(c) for c in op.columns)
+            items = ", ".join(f"{fill_value(c, op)} AS {ident(c)}" for c in op.columns)
+            return f"SELECT * EXCEPT ({cols}), {items} FROM {src}"
         if isinstance(op, ir.Limit):
             return f"SELECT * FROM {src} LIMIT {op.count}"
         if isinstance(op, ir.Distinct):

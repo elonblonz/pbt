@@ -34,9 +34,6 @@ M_TYPE_NAMES = {
 
 # Functions with a known reason why they cannot become SQL.
 UNSUPPORTED_REASONS = {
-    "Table.FillDown": "fill down depends on row order; SQL needs an explicit ordering column "
-                      "(LAST_VALUE(col, true) OVER (ORDER BY ...))",
-    "Table.FillUp": "fill up depends on row order; SQL needs an explicit ordering column",
     "Table.Pivot": "pivoting depends on the values in the data; not supported yet",
     "Table.ExpandRecordColumn": "nested record columns have no flat SQL equivalent",
     "Table.ExpandListColumn": "nested list columns have no flat SQL equivalent",
@@ -63,11 +60,14 @@ TABLE_FUNCS = {
     "Table.TransformColumnTypes", "Table.TransformColumns", "Table.AddColumn", "Table.Group",
     "Table.Sort", "Table.FirstN", "Table.Distinct", "Table.Buffer", "Table.NestedJoin",
     "Table.ReplaceValue", "Table.Combine", "Table.ReorderColumns", "Table.Unpivot",
-    "Table.UnpivotOtherColumns", "Table.AddIndexColumn",
+    "Table.UnpivotOtherColumns", "Table.AddIndexColumn", "Table.FillDown", "Table.FillUp",
 }
 
 INDEX_REASON = ("index numbers depend on the current row order; pbt converts an index column straight after "
                 "a Sort step (to ROW_NUMBER() OVER (ORDER BY ...)), so sort the rows first")
+
+FILL_REASON = ("{what} depends on row order; pbt converts it straight after a Sort step (to {sql} OVER "
+               "(ORDER BY ...)), so sort the rows first")
 
 # Warning attached to every appended step: the two languages line columns up differently.
 COMBINE_WARNING = ("Table.Combine matches columns by name; SQL UNION ALL matches them by position, "
@@ -670,6 +670,27 @@ class _Converter:
             raise Unsupported(f"an index column of type {args[4].raw} is not supported; index numbers are whole numbers")
         self.add(b.name, ir.AddIndex(name, list(sort.keys), start, increment, typ), src)
         return 1
+
+    def step_FillDown(self, b, args, bindings, i, up: bool = False):
+        func = "Table.FillUp" if up else "Table.FillDown"
+        if len(args) != 2:
+            raise Unsupported(f"expected {func}(table, columns)")
+        src = self.table_input(args[0])
+        order = ir.row_order(self.q, src)
+        if order is None:
+            what, sql = ("fill up", "FIRST_VALUE(col) IGNORE NULLS") if up else ("fill down", "LAST_VALUE(col) IGNORE NULLS")
+            raise Unsupported(f"{func}: {FILL_REASON.format(what=what, sql=sql)}")
+        columns = self.text_list(args[1])
+        if not columns:
+            raise Unsupported("fills no columns")
+        twice = next((c for c in columns if columns.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        self.add(b.name, ir.FillDown(columns, order, up), src)
+        return 1
+
+    def step_FillUp(self, b, args, bindings, i):
+        return self.step_FillDown(b, args, bindings, i, up=True)
 
     def whole_number(self, node: m.Node, what: str, default: int) -> int:
         """A literal whole number argument, or ``default`` for null."""
