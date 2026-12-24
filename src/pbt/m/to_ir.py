@@ -66,6 +66,16 @@ TABLE_FUNCS = {
 INDEX_REASON = ("index numbers depend on the current row order; pbt converts an index column straight after "
                 "a Sort step (to ROW_NUMBER() OVER (ORDER BY ...)), so sort the rows first")
 
+DISTINCT_REASON = ("removing duplicates on selected columns keeps the first row of each group, which depends on "
+                   "row order; pbt converts it straight after a Sort step (to QUALIFY ROW_NUMBER() OVER (PARTITION BY "
+                   "... ORDER BY ...) = 1), so sort the rows first, by the column that decides which row to keep")
+
+BUFFER_DROPPED = "Table.Buffer dropped (it only affects performance)"
+
+UNBUFFERED_WARNING = ("Power Query can skip a sort that comes before Table.Distinct, and then keep any row of a "
+                      "group rather than the first in sort order. The SQL keeps the first, and pbt build writes "
+                      "Table.Distinct(Table.Buffer(...)) so Power Query does too")
+
 FILL_REASON = ("{what} depends on row order; pbt converts it straight after a Sort step (to {sql} OVER "
                "(ORDER BY ...)), so sort the rows first")
 
@@ -455,7 +465,7 @@ class _Converter:
 
     def step_Buffer(self, b, args, bindings, i):
         self.aliases[b.name] = self.table_input(args[0])
-        self.q.warnings.append(f"{b.name}: Table.Buffer dropped (it only affects performance)")
+        self.q.warnings.append(f"{b.name}: {BUFFER_DROPPED}")
         return 1
 
     def step_SelectRows(self, b, args, bindings, i):
@@ -712,12 +722,49 @@ class _Converter:
         return 1
 
     def step_Distinct(self, b, args, bindings, i):
-        src = self.table_input(args[0])
-        if len(args) > 1:
-            raise Unsupported("removing duplicates on selected columns keeps the first row of each group, "
-                              "which depends on row order; SQL needs ROW_NUMBER() with an explicit ordering")
-        self.add(b.name, ir.Distinct(), src)
+        if not 1 <= len(args) <= 2:
+            raise Unsupported("expected Table.Distinct(table, columns)")
+        if len(args) == 1:
+            self.add(b.name, ir.Distinct(), self.table_input(args[0]))
+            return 1
+        source = args[0]
+        if _func_name(source) == "Table.Buffer" and len(source.args) == 1:
+            source = source.args[0]  # Table.Distinct(Table.Buffer(#"Sorted Rows"), …): what pbt writes back
+        src = self.table_input(source)
+        columns = self.distinct_columns(args[1])
+        order = ir.row_order(self.q, src)
+        if order is None:
+            raise Unsupported(f"Table.Distinct: {DISTINCT_REASON}")
+        buffer = self.buffer_step(source) if source is args[0] else None
+        if source is args[0] and buffer is None:
+            self.q.warnings.append(f"{b.name}: {UNBUFFERED_WARNING}")
+        elif buffer is not None:  # not dropped after all: pbt writes it back, inside the Table.Distinct
+            self.q.warnings = [w for w in self.q.warnings if w != f"{buffer}: {BUFFER_DROPPED}"]
+        self.add(b.name, ir.DistinctBy(columns, order), src)
         return 1
+
+    def buffer_step(self, node: m.Node) -> str | None:
+        """The Table.Buffer step ``node`` names (perhaps through other names for it), or None."""
+        name = node.name if isinstance(node, m.Ident) else None
+        while name in self.aliases:
+            b = self.bindings.get(name)
+            if b is not None and _func_name(b.expr) == "Table.Buffer":
+                return name
+            name = self.aliases[name]
+        return None
+
+    def distinct_columns(self, node: m.Node) -> list[str]:
+        """The columns Table.Distinct compares: "a" or {"a", "b"}; comparers are refused."""
+        if isinstance(node, m.ListExpr) and any(not (isinstance(x, m.Literal) and x.kind == "text") for x in node.items):
+            raise Unsupported("Table.Distinct with a comparer (such as Comparer.OrdinalIgnoreCase) is not supported "
+                              "yet; pbt compares the columns exactly, as Power Query does by default")
+        columns = self.text_list(node)
+        if not columns:
+            raise Unsupported("Table.Distinct on no columns")
+        twice = next((c for c in columns if columns.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        return columns
 
     def step_Combine(self, b, args, bindings, i):
         if len(args) > 1:

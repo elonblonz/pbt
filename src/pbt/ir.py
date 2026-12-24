@@ -347,18 +347,34 @@ class FillDown(Op):
     up: bool = False
 
 
+@dataclass
+class DistinctBy(Op):
+    """Keep the first row of each group of rows that share ``columns``, in sort order
+    (M ``Table.Distinct(t, {"a", "b"})`` after a sort, SQL ``QUALIFY ROW_NUMBER() OVER
+    (PARTITION BY a, b ORDER BY …) = 1``).
+
+    M keeps the first row in the order rows arrive, so the step's input is always one
+    whose order is ``order`` (see ``row_order``). Power Query may skip a sort it thinks
+    Table.Distinct doesn't need, so the M pbt writes buffers the sorted rows first:
+    ``Table.Distinct(Table.Buffer(#"Sorted Rows"), {"a", "b"})``.
+    """
+
+    columns: list[str]
+    order: list[tuple[str, bool]]  # (column, descending), as the Sort before it
+
+
 def row_order(q: "Query", step_name: str) -> list[tuple[str, bool]] | None:
     """The sort order step ``step_name``'s rows are in, when a step pbt can order by in SQL fixes it.
 
-    That's a Sort, or an index or fill step whose own input is in that order: both
-    keep the rows where they are. A fill that changed a sort column doesn't count,
-    as ordering by that column in SQL would then see the filled values. None for
-    anything else.
+    That's a Sort, or an index, fill or remove-duplicates step whose own input is in
+    that order: they keep the rows they return where they were. A fill that changed a
+    sort column doesn't count, as ordering by that column in SQL would then see the
+    filled values. None for anything else.
     """
     op = q.step(step_name).op
     if isinstance(op, Sort):
         return list(op.keys)
-    if isinstance(op, AddIndex):
+    if isinstance(op, (AddIndex, DistinctBy)):
         return list(op.order)
     if isinstance(op, FillDown) and not any(c in op.columns for c, _ in op.order):
         return list(op.order)

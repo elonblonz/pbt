@@ -139,6 +139,13 @@ def fill_window(op: ir.FillDown) -> str:
     return f"Window.orderBy({keys}).rowsBetween(Window.unboundedPreceding, Window.currentRow)"
 
 
+def distinct_window(op: ir.DistinctBy) -> str:
+    """The groups Table.Distinct compares, each in sort order."""
+    groups = ", ".join(repr(c) for c in op.columns)
+    keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.order)
+    return f"Window.partitionBy({groups}).orderBy({keys})"
+
+
 def fill_columns(op: ir.FillDown, window: str) -> str:
     """The last (first) value that isn't null in ``window``, for each filled column.
 
@@ -171,7 +178,7 @@ def emit(q: ir.Query) -> str:
         out.append(f"# pbt:warning {' '.join(w.split())}")
     if q.flags or q.warnings:
         out.append("")
-    if any(isinstance(s.op, (ir.AddIndex, ir.FillDown)) for s in q.steps):
+    if any(isinstance(s.op, (ir.AddIndex, ir.FillDown, ir.DistinctBy)) for s in q.steps):
         out[1:2] = ["from pyspark.sql import Window, functions as F"]
     if any(isinstance(s.op, ir.ReorderColumns) for s in q.steps):
         out += REORDER_HELPER
@@ -226,6 +233,12 @@ def emit(q: ir.Query) -> str:
             line = f"{src}.limit({op.count})"
         elif isinstance(op, ir.Distinct):
             line = f"{src}.distinct()"
+        elif isinstance(op, ir.DistinctBy):
+            # dropDuplicates keeps any row of a group; number them in sort order and keep the first.
+            window = var(f"{step.name}\0window", names)  # a name of its own, which no step can take
+            out.append(f"{window} = {distinct_window(op)}")
+            line = (f"{src}.withColumn('__pbt_row', F.row_number().over({window}))"
+                    ".where(F.col('__pbt_row') == 1).drop('__pbt_row')")
         elif isinstance(op, ir.Unpivot):
             # DataFrame.unpivot keeps nulls; Table.Unpivot (and SQL UNPIVOT) drop them.
             if op.keep is None:

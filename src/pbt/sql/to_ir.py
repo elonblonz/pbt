@@ -363,7 +363,7 @@ class _Compiler:
             raise Unsupported(_SETOP_REASON.format(op=type(sel).__name__.upper()))
         if not isinstance(sel, exp.Select):
             raise Unsupported(f"{type(sel).__name__.upper()} is not supported yet (only SELECT)")
-        for key in ("windows", "qualify", "laterals", "pivots", "offset"):
+        for key in ("windows", "laterals", "pivots", "offset"):
             if sel.args.get(key):
                 raise Unsupported(f"{key.upper()} is not supported yet")
         from_ = sel.args.get("from") or sel.args.get("from_")
@@ -386,6 +386,8 @@ class _Compiler:
         group = sel.args.get("group")
         has_agg = any(_has_aggregate(p) for p in sel.expressions)
         grouped = group is not None or has_agg
+        if sel.args.get("qualify") is not None:
+            cur = self.compile_qualify(sel, cur, scope, grouped)
         projected_from, first_projection = cur, len(self.q.steps)
         if grouped:
             cur, output = self.compile_group(sel, cur, scope)
@@ -701,6 +703,8 @@ class _Compiler:
                 owner = owner.parent
             if owner is not sel:
                 continue  # a subquery's, checked when it's compiled
+            if sel.args.get("qualify") is not None and _inside(w, sel.args["qualify"]):
+                continue  # checked by compile_qualify
             text = w.sql(dialect="databricks")
             fill = _fill_function(w)
             if fill is not None:
@@ -715,7 +719,9 @@ class _Compiler:
                                   "LAST_VALUE / FIRST_VALUE(col) IGNORE NULLS, which become fill down / up, "
                                   "are supported so far")
             if w.args.get("partition_by"):
-                raise Unsupported(f"{text}: {what} within groups (PARTITION BY) is not supported yet")
+                hint = (" (to keep one row per group, write QUALIFY ROW_NUMBER() OVER (PARTITION BY … ORDER BY …) = 1, "
+                        "which becomes Remove Duplicates)") if step == "number the rows" else ""
+                raise Unsupported(f"{text}: {what} within groups (PARTITION BY) is not supported yet{hint}")
             order = w.args.get("order")
             if order is None or not order.expressions:
                 raise Unsupported(f"{text}: without ORDER BY the result depends on row order; "
@@ -733,6 +739,69 @@ class _Compiler:
                                   f"the result, {step} in a CTE and use the column in the next one")
             if sel.args.get("group") is not None or any(_has_aggregate(p) for p in sel.expressions):
                 raise Unsupported(f"{text} in a SELECT with GROUP BY or aggregates: {step} in a later CTE")
+
+    def compile_qualify(self, sel: exp.Select, cur: str, scope: "_Scope", grouped: bool) -> str:
+        """``QUALIFY ROW_NUMBER() OVER (PARTITION BY a ORDER BY s) = 1`` -> Sort, then Table.Distinct on a.
+
+        Spark works out QUALIFY after WHERE and before the SELECT list, so the steps go there too.
+        """
+        cond = sel.args["qualify"].this
+        while isinstance(cond, exp.Paren):
+            cond = cond.this
+        text = cond.sql(dialect="databricks")
+        shape = (f"QUALIFY {text}: pbt reads QUALIFY ROW_NUMBER() OVER (PARTITION BY … ORDER BY …) = 1 as Remove "
+                 "Duplicates (keep the first row of each group); for other filters, number the rows in a CTE and "
+                 "filter in the next one")
+        window = None
+        if isinstance(cond, (exp.EQ, exp.LTE)) and _is_one(cond.expression):
+            window = cond.this
+        elif isinstance(cond, (exp.EQ, exp.GTE)) and _is_one(cond.this):
+            window = cond.expression
+        if not (isinstance(window, exp.Window) and isinstance(window.this, exp.RowNumber)):
+            raise Unsupported(shape)
+        wtext = window.sql(dialect="databricks")
+        if grouped:
+            raise Unsupported(f"QUALIFY {wtext} in a SELECT with GROUP BY or aggregates: group in an earlier CTE")
+        if any(p.find(exp.Window) for p in sel.expressions):
+            raise Unsupported(f"QUALIFY next to window functions in the SELECT list: Spark works those out before "
+                              "QUALIFY drops rows, and Power Query would do it after; remove the duplicates in a CTE "
+                              "of its own")
+        if window.args.get("spec"):
+            raise Unsupported(f"{wtext}: ROW_NUMBER() doesn't take a window frame")
+        partition = window.args.get("partition_by") or []
+        if not partition:
+            raise Unsupported(f"QUALIFY {wtext} = 1 without PARTITION BY keeps a single row; write ORDER BY … LIMIT 1")
+        order = window.args.get("order")
+        if order is None or not order.expressions:
+            raise Unsupported(f"{wtext}: without ORDER BY, which row of each group is kept depends on row order; "
+                              "say which column decides it")
+        aliases = {p.alias: p.this for p in sel.expressions if isinstance(p, exp.Alias)}
+
+        def column(node: exp.Expression, what: str) -> str:
+            if not isinstance(node, exp.Column) or isinstance(node.this, exp.Star):
+                raise Unsupported(f"{wtext}: {what} columns only; compute {node.sql(dialect='databricks')} "
+                                  "in an earlier CTE")
+            alias = aliases.get(node.name) if not node.table else None
+            if alias is not None and not (isinstance(alias, exp.Column) and alias.name == node.name):
+                raise Unsupported(f"{wtext}: {node.name} is also a name in the SELECT list; QUALIFY here reads the "
+                                  "table's columns, so compute the column in an earlier CTE")
+            return scope.name(node)
+
+        columns: list[str] = []
+        for p in partition:
+            name = column(p, "partition by")
+            if name not in columns:
+                columns.append(name)
+        keys = []
+        for o in order.expressions:
+            nulls_first = o.args.get("nulls_first")
+            if nulls_first is not None and bool(nulls_first) == bool(o.args.get("desc")):
+                raise Unsupported(f"{wtext}: Power Query sorts nulls first going up and last going down; "
+                                  "leave out NULLS FIRST / NULLS LAST")
+            keys.append((column(o.this, "order by"), bool(o.args.get("desc"))))
+        if ir.row_order(self.q, cur) != keys:
+            cur = self.new_step("Sorted Rows", ir.Sort(list(keys)), cur)
+        return self.new_step("Removed Duplicates", ir.DistinctBy(columns, keys), cur)
 
     def add_indexes(self, cur: str, indexes: list[tuple[str, ir.AddIndex]]) -> str:
         """Sort, then Table.AddIndexColumn, for each ROW_NUMBER() (no new sort when ``cur`` already is that one)."""
@@ -1542,6 +1611,10 @@ def _value_columns(node: exp.Expression) -> list[exp.Column]:
         if not (isinstance(o, exp.Order) and isinstance(o.parent, exp.Window)):
             out.append(c)
     return out
+
+
+def _is_one(node: exp.Expression) -> bool:
+    return isinstance(node, exp.Literal) and not node.is_string and node.this == "1"
 
 
 def _has_row_number(e: object) -> bool:

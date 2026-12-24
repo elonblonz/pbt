@@ -159,6 +159,12 @@ def _step(op: ir.Op, t: Table, done: dict[str, Table]) -> Table:
         return Table(t.columns, rows)
     if isinstance(op, ir.Limit):
         return Table(t.columns, t.rows[:op.count])
+    if isinstance(op, ir.DistinctBy):  # keeps the first row of each group in the order rows arrive, as M does
+        t.need([*op.columns, *(c for c, _ in op.order)])
+        first: dict = {}
+        for r in t.rows:
+            first.setdefault(tuple(r[c] for c in op.columns), r)
+        return Table(t.columns, list(first.values()))
     if isinstance(op, ir.Distinct):
         return Table(t.columns, list({tuple(r.items()): r for r in t.rows}.values()))
     if isinstance(op, ir.Group):

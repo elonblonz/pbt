@@ -382,6 +382,12 @@ class _Emitter:
             self.bind(name, f"Table.FirstN({src}, {op.count})")
         elif isinstance(op, ir.Distinct):
             self.bind(name, f"Table.Distinct({src})")
+        elif isinstance(op, ir.DistinctBy):
+            if ir.row_order(self.q, step.input) != op.order:
+                raise ValueError(f"{name}: removing duplicates on selected columns must come straight after the "
+                                 "Sort step that decides which row of each group to keep")
+            # Without the buffer, Power Query may skip the sort and keep any row of a group.
+            self.bind(name, f"Table.Distinct(Table.Buffer({src}), {m_list([m_text(c) for c in op.columns])})")
         elif isinstance(op, ir.Unpivot):
             func = "Table.Unpivot" if op.keep is None else "Table.UnpivotOtherColumns"
             cols = m_list([m_text(c) for c in (op.columns if op.keep is None else op.keep)])

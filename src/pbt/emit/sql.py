@@ -126,6 +126,13 @@ def index_value(op: ir.AddIndex) -> str:
     return value
 
 
+def distinct_window(op: ir.DistinctBy) -> str:
+    """Numbers the rows of each group in sort order, so that row 1 is the one Table.Distinct keeps."""
+    groups = ", ".join(ident(c) for c in op.columns)
+    keys = ", ".join(ident(c) + (" DESC" if d else "") for c, d in op.order)
+    return f"ROW_NUMBER() OVER (PARTITION BY {groups} ORDER BY {keys})"
+
+
 def fill_value(column: str, op: ir.FillDown) -> str:
     """The last value that isn't null, up to this row (fill down), or the first from this row on (fill up)."""
     keys = ", ".join(ident(c) + (" DESC" if d else "") for c, d in op.order)
@@ -224,6 +231,8 @@ class _Emitter:
             return f"SELECT * FROM {src} LIMIT {op.count}"
         if isinstance(op, ir.Distinct):
             return f"SELECT DISTINCT * FROM {src}"
+        if isinstance(op, ir.DistinctBy):
+            return f"SELECT * FROM {src} QUALIFY {distinct_window(op)} = 1"
         if isinstance(op, ir.Unpivot):
             # Spark's default, EXCLUDE NULLS, drops null values as Table.Unpivot does.
             cols = ", ".join(ident(c) for c in op.columns)

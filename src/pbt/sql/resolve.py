@@ -70,7 +70,7 @@ class _Resolver:
         for i, t in enumerate(self.tables[1:], start=1):
             self.join_keys(t, self.tables[:i])
         visible = [t for t in self.tables if t.returned]
-        for clause in ("expressions", "where", "group", "having", "order"):
+        for clause in ("expressions", "where", "qualify", "group", "having", "order"):
             found = self.sel.args.get(clause)
             for n, root in enumerate(found if isinstance(found, list) else [found] if found is not None else []):
                 for col in own_columns(root):
@@ -257,8 +257,9 @@ def lateral_aliases(sel: exp.Select, table: JoinedTable) -> list[str]:
     known = set(table.columns.names)
     for star in sel.find_all(exp.Star):  # * EXCEPT (b): the table has a b
         known.update(c.name for c in star.args.get("except") or star.args.get("except_") or [])
-    where = sel.args.get("where")
-    known.update(c.name for c in (own_columns(where) if where is not None else []))
+    for clause in ("where", "qualify"):  # these read the table's own columns
+        found = sel.args.get(clause)
+        known.update(c.name for c in (own_columns(found) if found is not None else []))
     known.update(c.name for c in own_columns(sel) if c.table)
     group = sel.args.get("group")
     roots = list(enumerate(sel.expressions)) + [(len(items), g) for g in (group.expressions if group else [])]

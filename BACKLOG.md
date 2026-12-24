@@ -150,8 +150,32 @@ the top unchecked item and follows your notes.
       automatically) makes the fill stay raw M. Steps that keep row order and don't touch a sort column
       (filters, type changes, added columns) could be allowed in between; say so here if your queries
       look like that and the next session will add it.
-- [ ] **Remove duplicates on selected columns ⇄ `ROW_NUMBER() … QUALIFY = 1`**
-      after an explicit sort.
+- [x] **Remove duplicates on selected columns ⇄ `QUALIFY ROW_NUMBER() OVER (PARTITION BY … ORDER BY …) = 1`**
+      when the step before is a sort (or an index, fill or remove-duplicates step straight after one, or a
+      dropped `Table.Buffer` of one). `Table.Distinct(#"Sorted Rows", {"CustomerID"})` after a sort by
+      OrderDate descending becomes `SELECT * FROM … QUALIFY ROW_NUMBER() OVER (PARTITION BY CustomerID ORDER BY
+      OrderDate DESC) = 1`. Accepts `"a"` or `{"a", "b"}` as the columns, and `Table.Buffer` inline or as its own
+      step. Hand-written `QUALIFY … = 1` (also `1 = …` and `<= 1`) becomes Sort + `Table.Distinct`, placed after
+      `WHERE` and before the `SELECT` list as in Spark, on joined columns too. Refused with a hint: other
+      `QUALIFY` filters, no `PARTITION BY` or `ORDER BY`, expressions, `QUALIFY` with `GROUP BY` or next to
+      window functions in the `SELECT` list, and a `QUALIFY` name that the `SELECT` list also computes.
+      Comparers (`Comparer.OrdinalIgnoreCase`) stay raw M. `ROW_NUMBER() OVER (PARTITION BY …)` in a `SELECT`
+      list is still refused, now with a hint pointing to `QUALIFY`. PySpark view: `F.row_number()` over
+      `Window.partitionBy(…).orderBy(…)`, keep row 1. Checked tonight (not in the test suite) by running pbt's SQL
+      in DuckDB through sqlglot and comparing with the M results.
+      *To decide (Lewis):* Power Query can skip a sort before `Table.Distinct` and keep any row of a group
+      (a known community issue; the fix is `Table.Buffer`). So `pbt build` **always** writes
+      `Table.Distinct(Table.Buffer(#"Sorted Rows"), {…})`, and `pbt import` warns when the M had no buffer.
+      That makes the M do what the SQL says, but it changes Desktop's M on the first build and stops query
+      folding from that step on (the buffered rows are loaded into memory). Alternatives: (a) keep it;
+      (b) only write `Table.Buffer` where the imported M had one (a `-- pbt:unbuffered <step>` line would
+      remember), so Desktop queries come back exactly as they were; (c) never write it. Say which here.
+      *To decide (Lewis):* Remove Duplicates with **no** sort before it (deduplicating a dimension key, say)
+      is still flagged, because which row survives is up to the engine. If your queries do this where the rows
+      of a key are identical anyway, pbt could convert it to `QUALIFY ROW_NUMBER() OVER (PARTITION BY a
+      ORDER BY a) = 1` with a warning; say so here.
+      *To check (Lewis):* the step name `Removed Duplicates` and the shape
+      `Table.Distinct(#"Sorted Rows", {"CustomerID"})` are what Desktop writes, from memory.
 
 ## Quality and linting
 
