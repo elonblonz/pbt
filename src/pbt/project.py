@@ -12,6 +12,7 @@ from .columns import ColumnLookup
 from .emit import m as emit_m
 from .emit import pyspark as emit_pyspark
 from .emit import sql as emit_sql
+from .lint import Linter, QueryLint
 from .m.to_ir import m_to_ir
 from .schema import ModelColumns
 from .sql.to_ir import sql_to_ir
@@ -155,3 +156,21 @@ def _rel(path: Path) -> str:
         return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
         return path.as_posix()
+
+
+def _model_texts(model: Path) -> dict[str, str]:
+    blocks = model_blocks(model)
+    return {query_name(b, blocks): b.text for b in blocks}
+
+
+def lint_path(target: Path, model: Path | None = None) -> list[QueryLint]:
+    """Lint every query of a model folder, or one .m/.pq/.sql file (with the model's queries for references)."""
+    if target.is_dir():
+        return [r for r in Linter(_model_texts(target)).lint_all()]
+    texts = _model_texts(model) if model else {}
+    name = target.stem
+    text = target.read_text(encoding="utf-8")
+    if target.suffix.lower() == ".sql":
+        text, _ = compile_sql(text, name, ModelColumns(model) if model else None)
+    texts[name] = text
+    return [Linter(texts).lint(name)]

@@ -8,14 +8,16 @@ from pathlib import Path
 import typer
 
 from . import __version__, ir
-from .project import build_model, check_model, compile_sql, convert_m, import_model
+from .lint import QueryLint
+from .project import build_model, check_model, compile_sql, convert_m, import_model, lint_path
 from .schema import ModelColumns
 
 app = typer.Typer(help="pbt: edit Power Query as Spark SQL or PySpark, and compile it back to M.",
                   no_args_is_help=True, add_completion=False)
 
 ICONS = {"full": "✔", "ok": "✔", "written": "✎", "partial": "◐", "failed": "✘", "error": "✘",
-         "stale": "!", "edited": "!", "skipped": "·"}
+         "stale": "!", "edited": "!", "skipped": "·", "folds": "✔", "breaks": "!", "no-fold": "·",
+         "unknown": "?"}
 
 
 def _report(results) -> None:
@@ -98,6 +100,39 @@ def check(
         typer.echo("no pbt-generated queries in this model")
     if any(r.status in ("stale", "edited", "error") for r in results):
         raise typer.Exit(1)
+
+
+@app.command()
+def lint(
+    target: Path = typer.Argument(..., help="A *.SemanticModel folder (or the PBIP project folder), "
+                                            "or one .m/.pq or .sql file."),
+    model: Path = typer.Option(None, "--model", help="For a single file: the model its other queries are in."),
+    as_json: bool = typer.Option(False, "--json", help="Print the findings as JSON."),
+) -> None:
+    """Find the steps that stop query folding, with the reason (exit 1 if any)."""
+    try:
+        results = lint_path(target, model)
+    except (ir.Unsupported, ValueError, FileNotFoundError) as exc:
+        typer.echo(f"✘ can't lint: {getattr(exc, 'reason', exc)}", err=True)
+        raise typer.Exit(2)
+    if as_json:
+        import json
+        typer.echo(json.dumps([r.as_dict() for r in results], indent=2, ensure_ascii=False))
+    else:
+        _lint_report(results)
+    if any(r.warnings for r in results):
+        raise typer.Exit(1)
+
+
+def _lint_report(results: list[QueryLint]) -> None:
+    width = max((len(r.name) for r in results), default=0)
+    for r in results:
+        typer.echo(f"{ICONS.get(r.status, '?')} {r.name.ljust(width)}  {r.status}")
+        for f in r.findings:
+            typer.echo(f"    {'also: ' if f.level == 'also' else ''}{f}")
+    counts = {s: sum(r.status == s for r in results) for s in ("folds", "breaks", "no-fold", "unknown")}
+    typer.echo(f"\n{counts['folds']} fold, {counts['breaks']} stop folding, "
+               f"{counts['no-fold']} read a source that never folds, {counts['unknown']} unclear.")
 
 
 @app.command()

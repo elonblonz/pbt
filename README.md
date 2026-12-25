@@ -34,6 +34,9 @@ pbt build MyReport.SemanticModel
 # 3. In CI: fail if generated M is stale or was edited by hand
 pbt check MyReport.SemanticModel
 
+# Find the steps that stop query folding
+pbt lint MyReport.SemanticModel
+
 # One-off conversions
 pbt convert query.m              # M   -> SQL (flags go to stderr)
 pbt convert query.m --to pyspark # M   -> PySpark
@@ -246,6 +249,28 @@ Things pbt **flags** (with the reason) include fill down/up, index columns and r
 - Fill down or up on an Excel or CSV sheet with no sort before it stays as raw M: the sheet's row order is the only order there is, and SQL has no row order to fill in.
 - Unpivot other columns straight from a database table stays as raw M: pbt can't see the table's columns, and the model only keeps the query's final columns.
 
+## Query folding (`pbt lint`)
+
+`pbt lint` reads every query in the model and reports the step where query folding stops, why, and how many later steps Power Query then runs itself instead of the source:
+
+```text
+$ pbt lint MyReport.SemanticModel
+! Sales          breaks
+    Added Index: Table.AddIndexColumn: index columns don't fold: Power Query numbers the rows itself; the 3 steps after it run in Power Query too
+    also: Invoked Custom Function: calls the custom function fnClean for each row; Power Query runs it itself, so this step doesn't fold (folding already stopped at "Added Index"; this step would stop it next)
+✔ Customers      folds
+· Sales Targets  no-fold
+    Source: Excel files don't fold, so Power Query does every step itself; nothing to fix here
+
+1 fold, 1 stop folding, 1 read a source that never folds, 0 unclear.
+```
+
+- **What it flags:** `Table.Buffer` (also inside another step), index columns, fill down/up, keep or remove bottom rows, reverse rows, transpose, promote/demote headers, inserted rows, split column; custom functions called for each row or applied to a column (from the model or defined in the query); per-row lookups into another table in an added column; "All Rows" groupings; joins and appends of data from two different sources (with the `EnableCrossDatabaseFolding` hint for two databases on one SQL Server); and steps after a native query (`Value.NativeQuery` without `[EnableFolding=true]`, or the `Query` option of `Sql.Database`).
+- **Sources:** SQL Server, Oracle, PostgreSQL, MySQL, Snowflake, BigQuery, Redshift, Teradata, SAP HANA, DB2, Databricks and Fabric count as folding sources. Excel, CSV, JSON, folders, SharePoint files and tables typed into the query never fold, so those queries get a note, not a warning. A query that reads another query carries on from where that one stopped; parameters count as their value.
+- **What it can't judge:** a step it doesn't know (`Table.Pivot`, say), an unfamiliar connector, or a custom function given the whole table gets a note, and pbt stops checking that query there rather than guess. It looks at the shape of each step, not at every function inside it: a filter that calls a text function your connector can't translate still passes. Desktop's *View Native Query* and folding indicators have the final word.
+- `pbt lint queries/Sales.sql` lints the M that a SQL file compiles to, and `pbt lint query.m --model MyReport.SemanticModel` lints one M file with the model's other queries in view. `--json` prints the findings for other tools.
+- It exits with 1 when a query stops folding, so it can run in CI next to `pbt check`. Note that `pbt build` writes a `Table.Buffer` for `QUALIFY ROW_NUMBER() … = 1` (see *Remove duplicates on selected columns* above), which `pbt lint` reports.
+
 ## Azure DevOps
 
 ```yaml
@@ -271,7 +296,8 @@ src/pbt/
   emit/m.py        plan -> M
   emit/pyspark.py  plan -> PySpark (output only for now)
   tmdl.py          find/replace M in TMDL partitions and expressions, read column definitions
-  project.py       import / build / check
+  lint.py          which steps stop query folding, and why
+  project.py       import / build / check / lint
 ```
 
 ## Development
@@ -290,5 +316,5 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
 - PySpark → M (read PySpark DataFrame chains back in)
-- Column-level lineage and a fold linter
+- Column-level lineage
 - External Tools button for Power BI Desktop

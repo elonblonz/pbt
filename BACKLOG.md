@@ -179,9 +179,26 @@ the top unchecked item and follows your notes.
 
 ## Quality and linting
 
-- [ ] **Fold linter (`pbt lint`):** flag steps that typically break query
-      folding (Table.Buffer, index columns, custom functions, steps after a
-      native query) with the step name and a reason.
+- [x] **Fold linter (`pbt lint`):** for every query in a model (or one `.m`/`.sql` file), the step where
+      folding stops, the reason, and how many later steps run in Power Query because of it; later steps
+      that would also stop it are listed as `also:`. Flags `Table.Buffer` (also nested), index columns,
+      fill down/up, bottom rows, reverse, transpose, promote/demote headers, inserted rows, split column,
+      custom functions per row or per column, per-row lookups into another table, "All Rows" groupings,
+      joins/appends across two sources (two databases, two lakehouses, or a non-folding query; with the
+      `EnableCrossDatabaseFolding` hint), and steps after a native query (`Value.NativeQuery` without
+      `[EnableFolding=true]`, or `Sql.Database(…, [Query=…])`). Excel/CSV/web/typed-in sources get a note,
+      not a warning. Unknown steps and connectors get a note and stop the check there rather than guess.
+      References between queries are followed, parameters resolve to their value, unused steps are
+      skipped. `--json` for other tools; exits 1 when a query stops folding. Native-query folding and
+      bottom rows were checked against Microsoft's docs; the rest is the usual community guidance.
+      *To decide (Lewis):* it flags the `Table.Buffer` that `pbt build` writes for `QUALIFY … = 1`
+      (the open question under *Remove duplicates* above). Options (b) or (c) there would silence it.
+      *To decide (Lewis):* exit code 1 on any stop makes it usable in CI, but most real models have a
+      few steps that can't fold on purpose. If you want it in CI, a `-- pbt:lint-ok <step>` line or a
+      `--max-breaks N` option is one short session; say which.
+      *To check (Lewis):* `Table.SplitColumn` is flagged as "usually doesn't fold", and `Table.Pivot`,
+      `Table.Skip` and `Table.AddRankColumn` are left as "pbt can't tell". If you see a Desktop folding
+      indicator that says otherwise on SQL Server or Databricks, note it here.
 - [ ] **Column-level lineage (`pbt lineage`):** for each output column, the
       source table/column it comes from, as text or JSON.
 
