@@ -1,0 +1,259 @@
+# Backlog
+
+Built from the README roadmap. Each item should fit in one nightly session.
+Ordered by how much it helps a consultant using pbt on real Power BI projects.
+Lewis: reorder freely, and add notes under any item; the nightly session takes
+the top unchecked item and follows your notes.
+
+## Sources
+
+- [x] **Databricks Unity Catalog sources.** `Databricks.Catalogs(...)` with
+      `Name/Kind` navigation (Database → Schema → Table/View) becomes
+      `catalog.schema.table` in SQL, and three-part names compile back to the
+      same navigation steps (`main_Database`, `sales_Schema`, `orders_Table`).
+      Views keep `Kind="View"` via a `-- pbt:view` comment. Also covers
+      `DatabricksMultiCloud.Catalogs`.
+      *To check (Lewis):* the view step shape (`x_View = …{[Name="x",Kind="View"]}`)
+      is written from memory of the connector; worth confirming against a real
+      Desktop query that reads a UC view.
+- [x] **`UNION ALL` ⇄ `Table.Combine`** for two or more inputs. M → SQL writes
+      positional `UNION ALL` plus a `pbt:warning` (M matches columns by name).
+      SQL → M accepts `UNION ALL`, `UNION ALL BY NAME`, and plain `UNION`
+      (as append + `Table.Distinct`, which is the same thing, rather than a flag);
+      positional branches with explicit but differently named columns are
+      refused. `EXCEPT` / `INTERSECT` are refused with a hint. PySpark view uses
+      `unionByName(allowMissingColumns=True)`.
+      *To decide (Lewis):* Databricks' docs don't list `UNION ALL BY NAME`, so pbt
+      emits positional `UNION ALL`. If your warehouses support `BY NAME`, emitting
+      it would remove the column-order caveat.
+- [x] **Fabric Lakehouse / Warehouse sources** as `schema.table`:
+      `Lakehouse.Contents` (with and without schemas), `Fabric.Warehouse`,
+      `Sql.Database` against a Fabric SQL endpoint, and `Sql.Databases` with a
+      database step. The workspace/lakehouse steps live in `-- pbt:connection`.
+      Navigation shapes were checked against Microsoft's Dataflow Gen2 docs.
+      *To check (Lewis):* those docs show Dataflow Gen2 M; worth comparing with
+      one import query made by the Lakehouse connector in Power BI Desktop.
+
+## Schema awareness
+
+- [x] **Read column lists and types from TMDL `column` definitions** into a
+      per-table schema object (`pbt.schema.read_schema`). Uses the Power Query
+      name (`sourceColumn`), and leaves out DAX columns and calculated tables.
+- [x] **Expand `SELECT *` across joins** using the schema, so `l.*, r.*` and
+      `SELECT *` joins compile to an expand of the right-hand columns. Columns
+      come from the joined query's steps, then from TMDL. Same-named join keys
+      are returned once; other same-named columns are refused with the `EXCEPT`
+      to write. `pbt check` reports a query as stale when those columns change.
+- [x] **Unqualified columns from a joined table.** `SELECT Region, Tier FROM Orders o
+      JOIN Customers c …` finds `Tier` in Customers using the schema, in every clause
+      and in `ON` / `USING`. Names in two tables or in none are refused; pbt warns
+      when it can't see enough tables to tell.
+- [x] **Name clashes pbt can't see.** `SELECT o.Region, c.Name FROM dbo.Orders o JOIN …`
+      failed to refresh if `dbo.Orders` also has a `Name`. With no note here, this uses
+      the temporary name: when pbt can't see every column to the left of a join, the
+      joined columns are expanded as `c.Name` and renamed after the `SELECT` list (or
+      the grouping). Next to `o.*` the name stays as written, so imported M round-trips
+      unchanged. Unaliased aggregates are named after the column as written
+      (`SUM(c.Amount)` → `sum_Amount`), and two aggregates with one name are refused.
+      *To check (Lewis):* this adds a `Renamed Columns` step to most hand-written joins
+      on a database table. If you'd rather have a warning and shorter M, say so here.
+- [x] **A computed column named like one pbt can't see.** `SELECT UPPER(City) AS Region
+      FROM dbo.Orders` added a column `Region`, which fails to refresh if `dbo.Orders`
+      already has one (with or without a join). With no note here, this uses the temporary
+      name: the column is added as `__pbt_Region` (step `Added Region`) and renamed after the
+      `SELECT` list, only when pbt can't show the table lacks that name. A query in the model,
+      a CTE that lists its columns, or a column already removed gets the plain add. Next to a
+      `*` nothing changes, and imported queries round-trip unchanged.
+      *To check (Lewis):* this adds a `Renamed Columns` step to most hand-written queries on a
+      database table. If you'd rather have a warning and shorter M for both this and the join
+      case, say so here and the next session will switch both.
+- [x] **Reusing a `SELECT` alias without a join.** `SELECT OrderID AS ID, ID * 2 AS Twice
+      FROM Orders` built M that asked for a column `ID`. Now uses what the alias stands
+      for, in the SELECT list and `GROUP BY`. The table's own column wins, as in Spark;
+      names in an `EXCEPT` list, `WHERE` or earlier in the list count as the table's.
+      When pbt can't see the table's columns it keeps today's reading (the table's
+      column) and warns, rather than refusing: a refusal would have broken swaps like
+      `OrderID AS CustomerID, CustomerID AS OrderID` on a database table.
+- [x] **`Table.ReorderColumns` ⇄ explicit column list.** A reorder step used to stop
+      translation there, so everything after it stayed raw M. When pbt can see every column
+      going in, the SQL lists them in Power Query's final order, plus a `-- pbt:reorder <step>`
+      line so `pbt build` writes `Table.ReorderColumns` again. Otherwise the SQL is
+      `SELECT a, b, * EXCEPT (a, b)`, which keeps the columns pbt can't see. Hand-written
+      `SELECT a, b, * EXCEPT (a, b)` becomes `Table.ReorderColumns`. Before, it silently left
+      the columns where they were. Power Query keeps unlisted columns in place (checked against
+      Microsoft's example and a second write-up); the PySpark view gets a helper that matches.
+      A partial list on known columns comes back as the full list, which gives the same order.
+      `MissingField` options are still flagged.
+      *To check (Lewis):* when a Desktop reorder lists every column of a database table, the
+      SQL reads `SELECT a, b, c, * EXCEPT (a, b, c)`, so the `*` keeps nothing. Databricks'
+      docs don't say whether an empty `* EXCEPT` is allowed. If it errors on your warehouse,
+      say so here and the next session will list the columns without the `*` when the
+      model's TMDL shows they're all there.
+- [x] **`Table.Unpivot` (explicit columns) ⇄ Spark `UNPIVOT`.** `UNPIVOT (Value FOR Attribute
+      IN (a, b))`, on a table, CTE, subquery or joined table. Both drop nulls (Spark's default
+      `EXCLUDE NULLS`). `INCLUDE NULLS`, several value columns and `IN (a AS x)` are refused with
+      a hint. Hand-written `UNPIVOT` and `PIVOT` used to be **silently dropped** (the M returned the
+      table un-unpivoted); `PIVOT` is now refused. PySpark view: `DataFrame.unpivot` plus a null
+      filter.
+      *To check (Lewis):* Microsoft's docs only show unpivoting the last columns. pbt assumes
+      Attribute/Value go after all kept columns when the unpivoted ones sit mid-table (as Spark
+      does). Column order doesn't affect the model, but if Desktop puts them where the unpivoted
+      columns were, say so and the next session will match it.
+- [x] **`Table.UnpivotOtherColumns` ⇄ `UNPIVOT`** when pbt can see every column going in: earlier
+      steps, or another query in the model (its steps, then its TMDL columns; `pbt import` now
+      passes the model to the M reader). A `-- pbt:unpivot-others <step> keep {…}` line makes
+      `pbt build` write `UnpivotOtherColumns` again, but only while the input still has exactly
+      those columns plus the listed ones; if it gains one, `pbt check` says stale and the build
+      writes `Table.Unpivot` (what the SQL says) with a warning, rather than silently keeping it.
+      Straight from a database table it stays raw M: pbt can't see the table, and TMDL only has
+      the query's final columns.
+      *To decide (Lewis):* that database-table case is probably the most common one in practice
+      (unpivoting a budget sheet or wide fact table). Options: (a) leave it as raw M; (b) let you
+      write the column list into a `-- pbt:columns dbo.Budget Dept, Jan, Feb` line once, which
+      pbt then uses for unpivots, reorders and joins; (c) read column lists from the warehouse
+      (needs credentials, so probably not). (b) is one session's work if you want it.
+
+## Window functions (given an ordering column)
+
+- [x] **Index column after a sort ⇄ `ROW_NUMBER() OVER (ORDER BY …)`**
+      (`Table.AddIndexColumn` straight after `Table.Sort`, or after a dropped `Table.Buffer` of one).
+      Start and increment become arithmetic (`ROW_NUMBER() OVER (…) - 1`, `(… - 1) * 10 + 100`), and
+      hand-written forms like those come back as the start and increment. `Int64.Type` is plain
+      `ROW_NUMBER()`; other number types are a `CAST`; an index with no type gets a
+      `-- pbt:untyped-index <step>` line so the build doesn't add one. Hand-written `ROW_NUMBER()` in a
+      `SELECT` list becomes Sort + Add Index (on a table pbt can't see, under a temporary name, as for
+      computed columns); `ORDER BY` an unselected column sorts after the index. Refused with a hint:
+      `PARTITION BY`, `RANK()` and other window functions, windows in `WHERE`/`QUALIFY`/grouped SELECTs,
+      non-default `NULLS FIRST/LAST`, `ORDER BY` an expression, and arithmetic other than `+ - *` by
+      whole numbers. Before, *every* `OVER (…)` was refused, and every Desktop index column stopped
+      translation there.
+      *To check (Lewis):* the `Int64.Type` shape (`Table.AddIndexColumn(#"Sorted Rows", "Index", 1, 1,
+      Int64.Type)`) is what current Desktop writes, from memory. Also unchecked: that Table.Sort puts
+      nulls first going up, as Spark does; pbt assumes so. If a Desktop query shows otherwise, say so here.
+- [x] **Fill down / up ⇄ `LAST_VALUE` / `FIRST_VALUE(col) IGNORE NULLS OVER (ORDER BY … ROWS …)`**
+      when the step before is a sort (or an index or fill step straight after one, or a dropped
+      `Table.Buffer` of one). Fill down's frame is `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`,
+      fill up's `ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING`; the explicit `ROWS` frame matters,
+      because the default `RANGE` frame lets rows that tie on the sort columns see each other.
+      Hand-written SQL also accepts `LAST_VALUE(c, true)` and `LAST(c) IGNORE NULLS`; fills with the same
+      order and direction become one step, as Desktop writes them. Refused with a hint: no `IGNORE NULLS`,
+      any other frame, `PARTITION BY`, a fill under a new name or inside an expression, a `SELECT` that also
+      reads the column before it's filled, and two fills where one orders by what the other filled.
+      A fill after a fill of a sort column stays raw M (SQL would order by the filled values).
+      `GROUP BY` detection no longer mistakes `LAST_VALUE … OVER` for an aggregate. PySpark view:
+      `F.last(c, ignorenulls=True)` over a `Window` with the same frame, via `withColumns`.
+      Checked tonight (not in the test suite) by running pbt's SQL in DuckDB through sqlglot and comparing
+      with the M results.
+      *To check (Lewis):* the step names `Filled Down` / `Filled Up` and the shape
+      `Table.FillDown(#"Sorted Rows",{"Dept"})` are what Desktop writes, from memory.
+      *To decide (Lewis):* a step between the sort and the fill (say *Changed Type*, often added
+      automatically) makes the fill stay raw M. Steps that keep row order and don't touch a sort column
+      (filters, type changes, added columns) could be allowed in between; say so here if your queries
+      look like that and the next session will add it.
+- [x] **Remove duplicates on selected columns ⇄ `QUALIFY ROW_NUMBER() OVER (PARTITION BY … ORDER BY …) = 1`**
+      when the step before is a sort (or an index, fill or remove-duplicates step straight after one, or a
+      dropped `Table.Buffer` of one). `Table.Distinct(#"Sorted Rows", {"CustomerID"})` after a sort by
+      OrderDate descending becomes `SELECT * FROM … QUALIFY ROW_NUMBER() OVER (PARTITION BY CustomerID ORDER BY
+      OrderDate DESC) = 1`. Accepts `"a"` or `{"a", "b"}` as the columns, and `Table.Buffer` inline or as its own
+      step. Hand-written `QUALIFY … = 1` (also `1 = …` and `<= 1`) becomes Sort + `Table.Distinct`, placed after
+      `WHERE` and before the `SELECT` list as in Spark, on joined columns too. Refused with a hint: other
+      `QUALIFY` filters, no `PARTITION BY` or `ORDER BY`, expressions, `QUALIFY` with `GROUP BY` or next to
+      window functions in the `SELECT` list, and a `QUALIFY` name that the `SELECT` list also computes.
+      Comparers (`Comparer.OrdinalIgnoreCase`) stay raw M. `ROW_NUMBER() OVER (PARTITION BY …)` in a `SELECT`
+      list is still refused, now with a hint pointing to `QUALIFY`. PySpark view: `F.row_number()` over
+      `Window.partitionBy(…).orderBy(…)`, keep row 1. Checked tonight (not in the test suite) by running pbt's SQL
+      in DuckDB through sqlglot and comparing with the M results.
+      *To decide (Lewis):* Power Query can skip a sort before `Table.Distinct` and keep any row of a group
+      (a known community issue; the fix is `Table.Buffer`). So `pbt build` **always** writes
+      `Table.Distinct(Table.Buffer(#"Sorted Rows"), {…})`, and `pbt import` warns when the M had no buffer.
+      That makes the M do what the SQL says, but it changes Desktop's M on the first build and stops query
+      folding from that step on (the buffered rows are loaded into memory). Alternatives: (a) keep it;
+      (b) only write `Table.Buffer` where the imported M had one (a `-- pbt:unbuffered <step>` line would
+      remember), so Desktop queries come back exactly as they were; (c) never write it. Say which here.
+      *To decide (Lewis):* Remove Duplicates with **no** sort before it (deduplicating a dimension key, say)
+      is still flagged, because which row survives is up to the engine. If your queries do this where the rows
+      of a key are identical anyway, pbt could convert it to `QUALIFY ROW_NUMBER() OVER (PARTITION BY a
+      ORDER BY a) = 1` with a warning; say so here.
+      *To check (Lewis):* the step name `Removed Duplicates` and the shape
+      `Table.Distinct(#"Sorted Rows", {"CustomerID"})` are what Desktop writes, from memory.
+
+## Quality and linting
+
+- [x] **Fold linter (`pbt lint`):** for every query in a model (or one `.m`/`.sql` file), the step where
+      folding stops, the reason, and how many later steps run in Power Query because of it; later steps
+      that would also stop it are listed as `also:`. Flags `Table.Buffer` (also nested), index columns,
+      fill down/up, bottom rows, reverse, transpose, promote/demote headers, inserted rows, split column,
+      custom functions per row or per column, per-row lookups into another table, "All Rows" groupings,
+      joins/appends across two sources (two databases, two lakehouses, or a non-folding query; with the
+      `EnableCrossDatabaseFolding` hint), and steps after a native query (`Value.NativeQuery` without
+      `[EnableFolding=true]`, or `Sql.Database(…, [Query=…])`). Excel/CSV/web/typed-in sources get a note,
+      not a warning. Unknown steps and connectors get a note and stop the check there rather than guess.
+      References between queries are followed, parameters resolve to their value, unused steps are
+      skipped. `--json` for other tools; exits 1 when a query stops folding. Native-query folding and
+      bottom rows were checked against Microsoft's docs; the rest is the usual community guidance.
+      *To decide (Lewis):* it flags the `Table.Buffer` that `pbt build` writes for `QUALIFY … = 1`
+      (the open question under *Remove duplicates* above). Options (b) or (c) there would silence it.
+      *To decide (Lewis):* exit code 1 on any stop makes it usable in CI, but most real models have a
+      few steps that can't fold on purpose. If you want it in CI, a `-- pbt:lint-ok <step>` line or a
+      `--max-breaks N` option is one short session; say which.
+      *To check (Lewis):* `Table.SplitColumn` is flagged as "usually doesn't fold", and `Table.Pivot`,
+      `Table.Skip` and `Table.AddRankColumn` are left as "pbt can't tell". If you see a Desktop folding
+      indicator that says otherwise on SQL Server or Databricks, note it here.
+- [x] **Column-level lineage (`pbt lineage`):** for each output column, the source table and column(s)
+      it comes from and the steps that change it (renames, type changes, computed/transformed columns as
+      SQL, aggregates, fills, index columns, unpivots, appends), as text or `--json` with a kind per column
+      (`direct` / `derived` / `aggregated` / `generated` / `unknown`). References to other queries are
+      followed to their tables (`dbo.Customers.Tier via Customers`); loops stop. `SELECT *` on a table pbt
+      can't see uses the model's TMDL columns, otherwise lists `*`. Raw M sources show their connector
+      (`Excel.Workbook`); columns passing through a raw M tail are marked, and ones only it makes are `unknown`.
+      pbt's temporary names (`__pbt_X`, `c.Name`) are hidden. Works on a model, one `.m`/`.sql` file
+      (`--model`), or a model with edited SQL (`--queries`); `--query` picks queries.
+      *To decide (Lewis):* filters, join keys, sorts and dedups aren't shown, since they change rows, not
+      column values. A `--rows` option could list, per query, the columns that decide which rows survive
+      (e.g. `WHERE Year = 2026`, join on `CustomerID`), which is often what an audit asks. Say if you want it.
+      *To decide (Lewis):* names are Power Query names (`sourceColumn`). When the model renames a column
+      (TMDL `column "Sales Amount"` with `sourceColumn: Amount`), the report could show the model's name too.
+      Say if that would help, e.g. for documenting a model for a client.
+
+## PySpark → M
+
+- [ ] **Parse simple DataFrame chains:** `spark.table`, `filter/where`,
+      `select`, `withColumn`, `withColumnRenamed`, `drop`.
+- [ ] **PySpark `groupBy().agg()`, `join`, `orderBy`, `limit`, `distinct`.**
+
+## Fixed along the way
+
+- [x] A query pbt can't translate at all (status "failed") now builds back
+      unchanged. Before, `pbt build` stopped on `SELECT NULL AS pbt_untranslated`,
+      and M that failed to parse came back wrapped in a broken `let`.
+
+- [x] Partly converted queries could build M that referred to steps that no
+      longer existed: a source step not named `dbo_X`, a table only the raw M
+      reads, or a dropped `Table.Buffer`. `pbt import` now records those names in
+      `-- pbt:step` lines. Queries imported before this fix need a re-import
+      (`pbt import --force`) to pick them up.
+- [x] Connections written over several lines, `{…}?[Data]?` navigation, and
+      navigation by `Item` without a `Schema` now survive the round trip.
+
+- [x] Hand-written SQL that built M which failed to refresh: `TRIM(Name) AS Name`
+      added a second `Name`; `ORDER BY` used a column that had been renamed or not
+      selected; a column selected twice; `SELECT o.*` returned joined columns that
+      only `WHERE` needed. Two output columns with the same name are now refused.
+- [x] `RIGHT`/`FULL JOIN … USING` silently lost the key of unmatched right-hand
+      rows. Now refused, with the `COALESCE` form to write instead.
+- [x] The lowest supported `sqlglot` is 26.33 (`>=25` was declared but never worked).
+- *To decide (Lewis):* in `SELECT * EXCEPT (Amount), CAST(Amount AS BIGINT) AS Amount,
+  Amount * 2 AS Doubled`, pbt converts `Amount` first, so `Doubled` uses the
+  converted value; SQL uses the original. `test_select_star_except_and_casts`
+  expects today's behaviour, so it was left alone and listed under Known
+  differences. Matching SQL means changing that test.
+
+- [x] More hand-written SQL that built M which failed to refresh: `HAVING` on a renamed
+      key (`SELECT Region AS R … HAVING R = 'x'`); an alias in a different case or one
+      that isn't in the query (`C.Tier`, `x.Tier`); `USING` on a key from an earlier join.
+- [x] `WITH` inside a subquery was silently dropped. Now refused, with a hint to move it.
+
+## Desktop integration
+
+- [ ] **External Tools button** (`.pbitool.json`) that runs `pbt import` on the
+      open model.

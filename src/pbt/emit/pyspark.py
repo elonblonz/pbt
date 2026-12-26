@@ -112,22 +112,82 @@ AGG = {"sum": "F.sum", "avg": "F.avg", "min": "F.min", "max": "F.max", "count": 
        "count_distinct": "F.countDistinct"}
 
 
+def index_column(op: ir.AddIndex) -> str:
+    """Table.AddIndexColumn after a sort: row_number() over that order, from ``start`` by ``increment``.
+
+    A window without partitionBy runs on one partition, as numbering every row in order must.
+    """
+    keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.order)
+    value = f"F.row_number().over(Window.orderBy({keys}))"
+    if op.increment != 1:
+        value = f"({value} - 1) * {op.increment}"
+        offset = op.start
+    else:
+        offset = op.start - 1
+    if offset:
+        value += f" {'+' if offset > 0 else '-'} {abs(offset)}"
+    if op.type not in (None, "int"):
+        value = f"({value}).cast({SPARK_TYPES[op.type]!r})"
+    return value
+
+
+def fill_window(op: ir.FillDown) -> str:
+    """The rows Table.FillDown (FillUp) looks at for each row: those up to it (from it), in sort order."""
+    keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.order)
+    if op.up:
+        return f"Window.orderBy({keys}).rowsBetween(Window.currentRow, Window.unboundedFollowing)"
+    return f"Window.orderBy({keys}).rowsBetween(Window.unboundedPreceding, Window.currentRow)"
+
+
+def distinct_window(op: ir.DistinctBy) -> str:
+    """The groups Table.Distinct compares, each in sort order."""
+    groups = ", ".join(repr(c) for c in op.columns)
+    keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.order)
+    return f"Window.partitionBy({groups}).orderBy({keys})"
+
+
+def fill_columns(op: ir.FillDown, window: str) -> str:
+    """The last (first) value that isn't null in ``window``, for each filled column.
+
+    ``withColumns`` works every column out from the input, as the SQL does, so filling a sort
+    column doesn't change the order the others are filled in.
+    """
+    func = "F.first" if op.up else "F.last"
+    items = ", ".join(f"{c!r}: {func}({c!r}, ignorenulls=True).over({window})" for c in op.columns)
+    return f".withColumns({{{items}}})"
+
+
+# Written once at the top of a script that reorders columns: Table.ReorderColumns exactly.
+REORDER_HELPER = [
+    "def reorder_columns(df, order):",
+    '    """Table.ReorderColumns: listed columns swap into the places they held; the others stay put."""',
+    "    queue = [c for c in order if c in df.columns]",
+    "    return df.select(*[queue.pop(0) if c in order else c for c in df.columns])",
+    "",
+    "",
+]
+
+
 def emit(q: ir.Query) -> str:
     names: dict[str, str] = {}
     out = [f"# pbt: query {q.name!r}. Each variable is one Power Query step.",
            "from pyspark.sql import functions as F", ""]
     for f in q.flags:
-        out.append(f"# pbt:flag {f}")
+        out.append(f"# pbt:flag {' '.join(str(f).split())}")
     for w in q.warnings:
-        out.append(f"# pbt:warning {w}")
+        out.append(f"# pbt:warning {' '.join(w.split())}")
     if q.flags or q.warnings:
         out.append("")
+    if any(isinstance(s.op, (ir.AddIndex, ir.FillDown, ir.DistinctBy)) for s in q.steps):
+        out[1:2] = ["from pyspark.sql import Window, functions as F"]
+    if any(isinstance(s.op, ir.ReorderColumns) for s in q.steps):
+        out += REORDER_HELPER
     for step in q.steps:
         v = var(step.name, names)
         src = names.get(step.input) if step.input else None
         op = step.op
         if isinstance(op, ir.SourceTable):
-            line = f"spark.table({'.'.join(p for p in (op.schema, op.table) if p)!r})"
+            line = f"spark.table({op.dotted!r})"
         elif isinstance(op, ir.SourceQuery):
             line = f"spark.table({op.name!r})  # Power Query query {op.name!r}: point this at its table"
         elif isinstance(op, ir.SourcePrelude):
@@ -147,6 +207,8 @@ def emit(q: ir.Query) -> str:
             line = f"{src}.select({', '.join(repr(c) for c in op.columns)})"
         elif isinstance(op, ir.RemoveColumns):
             line = f"{src}.drop({', '.join(repr(c) for c in op.columns)})"
+        elif isinstance(op, ir.ReorderColumns):
+            line = f"reorder_columns({src}, [{', '.join(repr(c) for c in op.columns)}])"
         elif isinstance(op, ir.RenameColumns):
             line = src + "".join(f".withColumnRenamed({a!r}, {b!r})" for a, b in op.pairs)
         elif isinstance(op, ir.ChangeTypes):
@@ -161,10 +223,35 @@ def emit(q: ir.Query) -> str:
         elif isinstance(op, ir.Sort):
             keys = ", ".join(f"F.col({c!r}).{'desc' if d else 'asc'}()" for c, d in op.keys)
             line = f"{src}.orderBy({keys})"
+        elif isinstance(op, ir.AddIndex):
+            line = f"{src}.withColumn({op.name!r}, {index_column(op)})"
+        elif isinstance(op, ir.FillDown):
+            window = var(f"{step.name}\0window", names)  # a name of its own, which no step can take
+            out.append(f"{window} = {fill_window(op)}")
+            line = src + fill_columns(op, window)
         elif isinstance(op, ir.Limit):
             line = f"{src}.limit({op.count})"
         elif isinstance(op, ir.Distinct):
             line = f"{src}.distinct()"
+        elif isinstance(op, ir.DistinctBy):
+            # dropDuplicates keeps any row of a group; number them in sort order and keep the first.
+            window = var(f"{step.name}\0window", names)  # a name of its own, which no step can take
+            out.append(f"{window} = {distinct_window(op)}")
+            line = (f"{src}.withColumn('__pbt_row', F.row_number().over({window}))"
+                    ".where(F.col('__pbt_row') == 1).drop('__pbt_row')")
+        elif isinstance(op, ir.Unpivot):
+            # DataFrame.unpivot keeps nulls; Table.Unpivot (and SQL UNPIVOT) drop them.
+            if op.keep is None:
+                cols = ", ".join(repr(c) for c in op.columns)
+                ids, values = f"[c for c in {src}.columns if c not in ({cols},)]", f"[{cols}]"
+            else:  # Table.UnpivotOtherColumns: every column it doesn't keep, as M works out at each refresh
+                cols = ", ".join(repr(c) for c in op.keep)
+                ids, values = f"[{cols}]", f"[c for c in {src}.columns if c not in ({cols},)]"
+            line = (f"{src}.unpivot({ids}, {values}, {op.attribute!r}, {op.value!r})"
+                    f".where(F.col({op.value!r}).isNotNull())")
+        elif isinstance(op, ir.Combine):
+            # unionByName with allowMissingColumns matches Table.Combine exactly (by name, nulls for gaps).
+            line = src + "".join(f".unionByName({names[o]}, allowMissingColumns=True)" for o in op.others)
         elif isinstance(op, ir.Join):
             right = names[op.right]
             how = {"inner": "inner", "left": "left", "right": "right", "full": "full",

@@ -29,7 +29,10 @@ def test_group_join_having_order_limit():
         ORDER BY Revenue DESC
         LIMIT 10""")
     assert 'Table.NestedJoin(dbo_Orders, {"CustomerID"}, dbo_Customers' in m_text
-    assert '{"Tier"}, {"CustomerTier"}' in m_text
+    # dbo.Orders may have its own Tier, so the expand uses a temporary name until the grouping is done.
+    assert '"dbo_Customers", {"Tier"}, {"c.Tier"})' in m_text
+    assert 'Table.Group(#"Added Custom", {"Region", "c.Tier"}' in m_text
+    assert '{{"c.Tier", "CustomerTier"}}' in m_text
     assert 'Text.StartsWith([Product], "Bike")' in m_text
     assert "List.Sum([__pbt_agg1])" in m_text
     assert "each [Revenue] > 1000" in m_text
@@ -41,9 +44,11 @@ def test_projection_with_expressions_and_renames():
                       CASE WHEN Score >= 50 THEN 'Pass' ELSE 'Fail' END AS Result
                       FROM People WHERE Deleted IS NULL""")
     assert "Table.SelectRows(People, each [Deleted] = null)" in m_text
-    assert '"Clean", each Text.Upper(Text.Trim([Name]))' in m_text
+    # pbt can't see People's columns, so it may already have a Clean: added under a temporary name.
+    assert '"__pbt_Clean", each Text.Upper(Text.Trim([Name]))' in m_text
     assert 'if [Score] >= 50 then "Pass" else "Fail"' in m_text
     assert '{"Name", "FullName"}' in m_text
+    assert '{"__pbt_Clean", "Clean"}' in m_text and '{"__pbt_Result", "Result"}' in m_text
 
 
 def test_select_star_except_and_casts():
@@ -65,8 +70,10 @@ def test_missing_connection_is_explained():
 
 
 @pytest.mark.parametrize("sql, reason", [
-    ("SELECT a, ROW_NUMBER() OVER (ORDER BY b) AS rn FROM t", "window"),
-    ("SELECT * FROM a UNION ALL SELECT * FROM b", "UNION"),
+    # ROW_NUMBER() OVER (ORDER BY b) now becomes an index column (tests/test_index.py);
+    # other window functions are still refused.
+    ("SELECT a, SUM(b) OVER (ORDER BY a) AS running FROM t", "only ROW_NUMBER()"),
+    ("SELECT * FROM a EXCEPT SELECT * FROM b", "EXCEPT"),
     ("SELECT * FROM a JOIN b ON a.k = b.k", "doesn't know b's columns"),
     ("SELECT a FROM t WHERE a = NULL", "IS NULL"),
     ("SELECT a FROM t WHERE b IN (SELECT b FROM u)", "subquery"),

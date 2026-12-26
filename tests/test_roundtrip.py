@@ -125,6 +125,25 @@ def test_parse_error_becomes_flag():
     assert "couldn't parse" in q.flags[0].reason
 
 
+@pytest.mark.parametrize("src", [
+    'let\n    Source = Sql.Database("srv", "db")\nin\n    Source',          # nothing to translate
+    'let\n    Source = Sql.Database("srv", "db"),\n    N = Table.RowCount(Source)\nin\n    N',
+    "let Source = in Source",                                            # M pbt can't parse
+])
+def test_fully_untranslated_query_builds_back_unchanged(src):
+    q = m_to_ir(src)
+    assert q.status == "failed"
+    sql1 = emit_sql.emit(q)
+    m2 = emit_m.emit(sql_to_ir(sql1))
+    assert m2.strip() == src.strip()
+    assert emit_sql.emit(m_to_ir(m2)) == sql1
+
+
+def test_untranslated_placeholder_without_raw_m_is_explained():
+    with pytest.raises(ir.Unsupported, match="raw-m"):
+        sql_to_ir("SELECT NULL AS pbt_untranslated")
+
+
 def test_anti_join_roundtrip():
     src = '''let
     Source = Sql.Database("srv", "db"),
@@ -144,4 +163,17 @@ def test_added_column_type_is_kept():
     q1, sql1, m2, sql3 = roundtrip(src)
     assert "CAST(A * 2 AS BIGINT) AS C" in sql1
     assert m2.count("Int64.Type") == 1 and '"C", each Int64.From([A] * 2), Int64.Type)' in m2
+    assert sql1 == sql3
+
+
+def test_merged_columns_keep_their_order():
+    src = '''let
+    Source = Sql.Database("srv", "db"),
+    dbo_T = Source{[Schema="dbo",Item="T"]}[Data],
+    #"Merged Queries" = Table.NestedJoin(dbo_T, {"K"}, Other, {"K"}, "Other", JoinKind.LeftOuter),
+    #"Expanded Other" = Table.ExpandTableColumn(#"Merged Queries", "Other", {"A", "B", "C"}, {"Other.A", "B", "Other.C"})
+in
+    #"Expanded Other"'''
+    _, sql1, m2, sql3 = roundtrip(src)
+    assert '{"A", "B", "C"}, {"Other.A", "B", "Other.C"}' in m2
     assert sql1 == sql3

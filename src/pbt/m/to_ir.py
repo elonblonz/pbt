@@ -10,10 +10,14 @@ raw M, so nothing is ever lost.
 from __future__ import annotations
 
 import datetime as dt
+import re
+from dataclasses import dataclass
 
 from .. import ir
+from ..columns import ColumnLookup, step_columns
 from ..ir import Unsupported
 from . import ast as m
+from .connection import one_line
 from .parser import MParseError, parse
 
 # ------------------------------------------------------------------ type mapping
@@ -30,18 +34,9 @@ M_TYPE_NAMES = {
 
 # Functions with a known reason why they cannot become SQL.
 UNSUPPORTED_REASONS = {
-    "Table.FillDown": "fill down depends on row order; SQL needs an explicit ordering column "
-                      "(LAST_VALUE(col, true) OVER (ORDER BY ...))",
-    "Table.FillUp": "fill up depends on row order; SQL needs an explicit ordering column",
-    "Table.AddIndexColumn": "index numbers depend on the current row order; SQL needs "
-                            "ROW_NUMBER() OVER (ORDER BY <column>)",
     "Table.Pivot": "pivoting depends on the values in the data; not supported yet",
-    "Table.Unpivot": "unpivoting needs the column list; not supported yet",
-    "Table.UnpivotOtherColumns": "'unpivot other columns' needs the table's full schema, which pbt doesn't know",
-    "Table.ReorderColumns": "reordering needs the table's full column list, which pbt doesn't know",
     "Table.ExpandRecordColumn": "nested record columns have no flat SQL equivalent",
     "Table.ExpandListColumn": "nested list columns have no flat SQL equivalent",
-    "Table.Combine": "appending tables (UNION ALL BY NAME) is not supported yet",
     "Table.SplitColumn": "splitter functions are not supported yet",
     "Table.PromoteHeaders": "promoting headers depends on the first row's values",
     "Table.DemoteHeaders": "demoting headers depends on the column names as data",
@@ -64,8 +59,29 @@ TABLE_FUNCS = {
     "Table.SelectRows", "Table.SelectColumns", "Table.RemoveColumns", "Table.RenameColumns",
     "Table.TransformColumnTypes", "Table.TransformColumns", "Table.AddColumn", "Table.Group",
     "Table.Sort", "Table.FirstN", "Table.Distinct", "Table.Buffer", "Table.NestedJoin",
-    "Table.ReplaceValue",
+    "Table.ReplaceValue", "Table.Combine", "Table.ReorderColumns", "Table.Unpivot",
+    "Table.UnpivotOtherColumns", "Table.AddIndexColumn", "Table.FillDown", "Table.FillUp",
 }
+
+INDEX_REASON = ("index numbers depend on the current row order; pbt converts an index column straight after "
+                "a Sort step (to ROW_NUMBER() OVER (ORDER BY ...)), so sort the rows first")
+
+DISTINCT_REASON = ("removing duplicates on selected columns keeps the first row of each group, which depends on "
+                   "row order; pbt converts it straight after a Sort step (to QUALIFY ROW_NUMBER() OVER (PARTITION BY "
+                   "... ORDER BY ...) = 1), so sort the rows first, by the column that decides which row to keep")
+
+BUFFER_DROPPED = "Table.Buffer dropped (it only affects performance)"
+
+UNBUFFERED_WARNING = ("Power Query can skip a sort that comes before Table.Distinct, and then keep any row of a "
+                      "group rather than the first in sort order. The SQL keeps the first, and pbt build writes "
+                      "Table.Distinct(Table.Buffer(...)) so Power Query does too")
+
+FILL_REASON = ("{what} depends on row order; pbt converts it straight after a Sort step (to {sql} OVER "
+               "(ORDER BY ...)), so sort the rows first")
+
+# Warning attached to every appended step: the two languages line columns up differently.
+COMBINE_WARNING = ("Table.Combine matches columns by name; SQL UNION ALL matches them by position, "
+                   "so every input must have the same columns in the same order")
 
 SCALAR_FUNCS = {
     "Text.Upper": "upper", "Text.Lower": "lower", "Text.Trim": "trim", "Text.Length": "length",
@@ -85,7 +101,7 @@ JOIN_KINDS = {
     "JoinKind.FullOuter": "full", "JoinKind.LeftAnti": "left_anti", "JoinKind.RightAnti": "right_anti",
 }
 
-STEP_DEFAULTS = {"Sql.Database", "Sql.Databases"}
+STEP_DEFAULTS = {"Sql.Database", *ir.CONTAINER_LEVELS, *ir.DATABRICKS_CONNECTORS}
 
 # Connector / file-parsing namespaces whose steps form the query's source.
 SOURCE_NAMESPACES = {
@@ -104,12 +120,48 @@ def _func_name(node: m.Node) -> str | None:
     return None
 
 
+def _mentions(node: object, names) -> bool:
+    """True when an expression refers to any of these names."""
+    if isinstance(node, m.Ident) and node.name in names:
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(_mentions(x, names) for x in node)
+    if isinstance(node, (m.Node, m.Binding)):
+        return any(_mentions(v, names) for v in vars(node).values())
+    return False
+
+
+def _uses_name(raw: str, name: str) -> bool:
+    """True when raw M text contains this step name, bare or as #"name"."""
+    if '#"' + name.replace('"', '""') + '"' in raw:
+        return True
+    return re.search(rf"(?<![\w.\"]){re.escape(name)}(?![\w\"])", raw) is not None
+
+
+@dataclass(frozen=True)
+class _Nav:
+    """How far navigation from the connection has got.
+
+    ``path`` holds the workspace/lakehouse/database keys passed on the way (raw
+    M records); ``table`` is set once it reaches a table.
+    """
+
+    path: tuple[str, ...] = ()
+    catalog: str | None = None
+    schema: str | None = None
+    table: ir.SourceTable | None = None
+
+
 class _Converter:
-    def __init__(self, name: str):
+    def __init__(self, name: str, lookup: ColumnLookup | None = None):
         self.q = ir.Query(name=name)
+        self.lookup = lookup
         self.aliases: dict[str, str] = {}
         self.bindings: dict[str, m.Binding] = {}
         self.connection_step: str | None = None
+        self.base_connection: str | None = None  # the connector call, before any container path
+        self.container: tuple[str, ...] = ()  # the workspace/lakehouse/database the tables are in
+        self.partial_nav: dict[str, _Nav] = {}
 
     # ------------------------------------------------------------- utilities
     def resolve(self, name: str) -> str:
@@ -137,24 +189,103 @@ class _Converter:
         raise Unsupported("its input is a nested expression; split it into its own step")
 
     def navigation(self, node: m.Node, step_name: str | None = None) -> str | None:
-        """Source{[Schema="dbo",Item="Orders"]}[Data] against the SQL connection."""
+        """Navigation from the connection to a table.
+
+        SQL Server: ``Source{[Schema="dbo",Item="Orders"]}[Data]``.
+        Databricks: ``Source{[Name="main",Kind="Database"]}[Data]``, then
+        ``{[Name="sales",Kind="Schema"]}``, then ``{[Name="orders",Kind="Table"]}``,
+        either as separate steps or chained in one expression.
+        Fabric: ``{[workspaceId=...]}`` then ``{[lakehouseId=...]}`` or
+        ``{[warehouseId=...]}``, then the table. ``Sql.Databases``: ``{[Name="db"]}``,
+        then the table. These leading steps become part of the connection.
+
+        Returns the step name of the source table. A step that only navigates part
+        of the way is remembered and also returns its own name.
+        """
+        nav = self._nav_state(node)
+        if nav is None:
+            return None
+        n = min(len(nav.path), len(self.container))
+        if nav.path[:n] != self.container[:n]:
+            return None  # a second workspace, lakehouse or database; a query has one connection
+        if len(nav.path) > len(self.container):
+            self.container = nav.path
+            self.q.connection = self.base_connection + "".join(f"{{{key}}}[Data]" for key in nav.path)
+        if nav.table is None:
+            if step_name is None:
+                raise Unsupported("navigates to a catalog, schema or database rather than a table")
+            self.partial_nav[step_name] = nav
+            return step_name
+        if ir.is_lakehouse(self.q.connection):
+            others = [s.op for s in self.q.steps if isinstance(s.op, ir.SourceTable)]
+            if any((t.schema is None) != (nav.table.schema is None) for t in others):
+                return None
+        if step_name is None:
+            step_name = ir.unique_name(nav.table.default_step_name, {s.name for s in self.q.steps})
+        self.add(step_name, nav.table)
+        return step_name
+
+    def _nav_state(self, node: m.Node) -> _Nav | None:
         if not (isinstance(node, m.FieldAccess) and node.name == "Data"
                 and isinstance(node.target, m.ItemAccess)
-                and isinstance(node.target.target, m.Ident)
                 and isinstance(node.target.key, m.RecordExpr)):
             return None
-        if self.resolve(node.target.target.name) != self.connection_step:
+        if node.optional or node.target.optional:
+            return None  # {...}? and [Data]? return null when the table is missing; a plain table name can't
+        base_node = node.target.target
+        if isinstance(base_node, m.Ident):
+            base_name = self.resolve(base_node.name)
+            if base_name == self.connection_step:
+                base = _Nav()
+            elif base_name in self.partial_nav:
+                base = self.partial_nav[base_name]
+            else:
+                return None
+        else:
+            base = self._nav_state(base_node)
+            if base is None or base.table is not None:
+                return None
+        key = node.target.key
+        levels = ir.container_levels(self.q.connection)
+        if len(base.path) < len(levels):
+            # Workspace, lakehouse, database...: kept as written, so parameters are fine here.
+            if len(key.fields) != 1 or key.fields[0][0] not in levels[len(base.path)]:
+                return None
+            if _mentions(key.fields[0][1], self.bindings):
+                return None
+            return _Nav(path=(*base.path, one_line(key.raw)))
+        fields = {}
+        for k, v in key.fields:
+            if not (isinstance(v, m.Literal) and v.kind == "text"):
+                return None
+            fields[k] = v.value
+
+        if ir.is_databricks(self.q.connection):
+            if set(fields) != {"Name", "Kind"}:
+                return None
+            kind, name = fields["Kind"], fields["Name"]
+            if kind == "Database" and base.catalog is None and base.schema is None:
+                return _Nav(catalog=name)
+            if kind == "Schema" and base.catalog is not None and base.schema is None:
+                return _Nav(catalog=base.catalog, schema=name)
+            if kind in ("Table", "View") and base.catalog is not None and base.schema is not None:
+                return _Nav(table=ir.SourceTable(base.schema, name, catalog=base.catalog, kind=kind))
             return None
-        fields = {k: v for k, v in node.target.key.fields}
-        item = fields.get("Item")
-        schema = fields.get("Schema")
-        if not isinstance(item, m.Literal) or item.kind != "text":
+
+        if ir.is_lakehouse(self.q.connection):
+            if set(fields) != {"Id", "ItemKind"}:
+                return None
+            if fields["ItemKind"] == "Schema" and base.schema is None:
+                return _Nav(path=base.path, schema=fields["Id"])
+            if fields["ItemKind"] == "Table":
+                return _Nav(path=base.path, table=ir.SourceTable(base.schema, fields["Id"]))
+            return None  # Files, shortcuts to folders, ...
+
+        # SQL Server style (Fabric warehouses too): one step straight from the database.
+        # Without a schema, SQL would have a bare name, which means another query.
+        if set(fields) != {"Schema", "Item"}:
             return None
-        schema_name = schema.value if isinstance(schema, m.Literal) else None
-        name = step_name or (f"{schema_name}_{item.value}" if schema_name else item.value)
-        name = ir.unique_name(name, {s.name for s in self.q.steps}) if step_name is None else name
-        self.add(name, ir.SourceTable(schema_name, item.value))
-        return name
+        return _Nav(path=base.path, table=ir.SourceTable(fields["Schema"], fields["Item"]))
 
     # ------------------------------------------------------------- top level
     def convert(self, tree: m.Node) -> ir.Query:
@@ -188,8 +319,7 @@ class _Converter:
         return self.q
 
     def keep_tail(self, bindings: list[m.Binding], i: int, body: m.Node) -> None:
-        translated = [s.name for s in self.q.steps]
-        after = translated[-1] if translated else None
+        after = self._tail_start(bindings[i].expr if i < len(bindings) else body)
         if after is None:
             # Nothing translated: the whole query becomes the source prelude.
             raw = [b.raw for b in bindings[:i]]
@@ -197,6 +327,60 @@ class _Converter:
             return
         self.q.output = after
         self.q.tail = ir.RawTail(after=after, bindings=[b.raw for b in bindings[i:]], body=body.raw)
+        self.q.tail_names = self._tail_names("\n".join([*self.q.tail.bindings, body.raw]))
+
+    def _tail_start(self, node: m.Node) -> str | None:
+        """The translated step the raw tail continues from."""
+        if isinstance(node, m.Invoke) and node.args:
+            node = node.args[0]
+        if isinstance(node, m.Ident) and self.q.has_step(self.resolve(node.name)):
+            return self.resolve(node.name)
+        for wanted in (lambda s: not isinstance(s.op, ir.SOURCE_OPS), lambda s: True):
+            for s in reversed(self.q.steps):
+                if wanted(s):
+                    return s.name
+        return None
+
+    def _tail_names(self, raw: str) -> dict[str, str]:
+        """Names the raw tail uses that the SQL wouldn't otherwise carry.
+
+        Translated steps keep their names as CTEs, but connection, navigation and
+        table steps get default names, and dropped or merged steps get none.
+        """
+        refs: dict[str, str] = {}
+        if self.connection_step is not None:
+            refs[self.connection_step] = "connection 1"
+        for name, nav in self.partial_nav.items():
+            if nav.schema is not None:
+                refs[name] = "schema " + ir.dotted(nav.catalog, nav.schema)
+            elif nav.catalog is not None:
+                refs[name] = "catalog " + ir.dotted(nav.catalog)
+            else:
+                refs[name] = f"connection {len(nav.path) + 1}"
+        for s in self.q.steps:
+            if isinstance(s.op, ir.SourceTable):
+                refs[s.name] = ir.table_ref(s.op)
+            elif isinstance(s.op, ir.SourceQuery):
+                refs[s.name] = f"query {s.op.name}"
+            elif isinstance(s.op, ir.Join) and s.op.merge_step:
+                refs[s.op.merge_step] = f"merge {s.name}"
+        for name in self.aliases:
+            target = self.resolve(name)
+            refs[name] = refs.get(target, f"step {target}")
+
+        used = set()  # steps the SQL will mention anyway
+        for s in self.q.steps:
+            used.update([s.input, getattr(s.op, "right", None), *getattr(s.op, "others", [])])
+        used.add(self.q.output)
+        out = {}
+        for name, ref in refs.items():
+            if not _uses_name(raw, name) or ref == f"query {name}":
+                continue
+            if name in used and self.q.has_step(name) and isinstance(self.q.step(name).op, ir.SourceTable) \
+                    and name == self.q.step(name).op.default_step_name:
+                continue  # pbt build gives it this name without being told
+            out[name] = ref
+        return out
 
     def convert_prelude(self, bindings: list[m.Binding]) -> int:
         """Consume leading source steps; returns the index of the first transform."""
@@ -210,7 +394,7 @@ class _Converter:
         fname = _func_name(first.expr)
         # Sql.Database + navigation => connection + table
         if fname in STEP_DEFAULTS and not self._has_native_query(first.expr):
-            self.q.connection = first.expr.raw
+            self.q.connection = self.base_connection = one_line(first.expr.raw)
             self.connection_step = first.name
             if n == 1:
                 return 1  # navigation will happen inside later steps
@@ -218,6 +402,9 @@ class _Converter:
                 return n
             self.q.connection = None
             self.connection_step = None
+            self.base_connection = None
+            self.container = ()
+            self.partial_nav.clear()
             self.q.steps.clear()
         if n == 1 and isinstance(first.expr, m.Ident) and first.expr.name not in self.bindings:
             self.add(first.name, ir.SourceQuery(first.expr.name))
@@ -278,7 +465,7 @@ class _Converter:
 
     def step_Buffer(self, b, args, bindings, i):
         self.aliases[b.name] = self.table_input(args[0])
-        self.q.warnings.append(f"{b.name}: Table.Buffer dropped (it only affects performance)")
+        self.q.warnings.append(f"{b.name}: {BUFFER_DROPPED}")
         return 1
 
     def step_SelectRows(self, b, args, bindings, i):
@@ -302,6 +489,57 @@ class _Converter:
     def _no_missing_field(self, args):
         if len(args) > 2:
             raise Unsupported("MissingField options are not supported")
+
+    def step_ReorderColumns(self, b, args, bindings, i):
+        src = self.table_input(args[0])
+        if len(args) > 2:
+            raise Unsupported("MissingField options are not supported")
+        columns = self.text_list(args[1])
+        twice = next((c for c in columns if columns.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        self.add(b.name, ir.ReorderColumns(columns), src)
+        return 1
+
+    def step_Unpivot(self, b, args, bindings, i):
+        src = self.table_input(args[0])
+        if len(args) != 4:
+            raise Unsupported("expected Table.Unpivot(table, columns, attribute column, value column)")
+        columns = self.text_list(args[1])
+        if not columns:
+            raise Unsupported("unpivots no columns")
+        twice = next((c for c in columns if columns.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        attribute, value = self.text(args[2]), self.text(args[3])
+        if attribute == value:
+            raise Unsupported(f"names the attribute and the value column both {attribute}")
+        self.add(b.name, ir.Unpivot(columns, attribute, value), src)
+        return 1
+
+    def step_UnpivotOtherColumns(self, b, args, bindings, i):
+        src = self.table_input(args[0])
+        if len(args) != 4:
+            raise Unsupported("expected Table.UnpivotOtherColumns(table, columns, attribute column, value column)")
+        keep = self.text_list(args[1])
+        twice = next((c for c in keep if keep.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        attribute, value = self.text(args[2]), self.text(args[3])
+        if attribute == value:
+            raise Unsupported(f"names the attribute and the value column both {attribute}")
+        cols = step_columns(self.q, src, self.lookup)
+        if not cols.complete:
+            raise Unsupported("'unpivot other columns' needs every column of its input, and pbt can't see "
+                              f"them for {src}; SQL's UNPIVOT has to list the columns it unpivots")
+        missing = next((c for c in keep if c not in cols.names), None)
+        if missing is not None:
+            raise Unsupported(f"keeps the column {missing}, which {src} doesn't have")
+        columns = [c for c in cols.names if c not in keep]
+        if not columns:
+            raise Unsupported("keeps every column, so there's nothing to unpivot")
+        self.add(b.name, ir.Unpivot(columns, attribute, value, keep=[c for c in cols.names if c in keep]), src)
+        return 1
 
     def step_RenameColumns(self, b, args, bindings, i):
         src = self.table_input(args[0])
@@ -425,6 +663,56 @@ class _Converter:
         self.add(b.name, ir.Sort(keys), src)
         return 1
 
+    def step_AddIndexColumn(self, b, args, bindings, i):
+        if not 2 <= len(args) <= 5:
+            raise Unsupported("expected Table.AddIndexColumn(table, name, start, increment, type)")
+        src = self.table_input(args[0])
+        sort = self.q.step(src).op
+        if not isinstance(sort, ir.Sort):
+            raise Unsupported(f"Table.AddIndexColumn: {INDEX_REASON}")
+        name = self.text(args[1])
+        start = self.whole_number(args[2], "start", 0) if len(args) > 2 else 0
+        increment = self.whole_number(args[3], "increment", 1) if len(args) > 3 else 1
+        if increment == 0:
+            raise Unsupported("an index that goes up by 0 gives every row the same number; add a column instead")
+        typ = self.m_type(args[4]) if len(args) > 4 else None
+        if typ is not None and typ not in ir.INDEX_TYPES:
+            raise Unsupported(f"an index column of type {args[4].raw} is not supported; index numbers are whole numbers")
+        self.add(b.name, ir.AddIndex(name, list(sort.keys), start, increment, typ), src)
+        return 1
+
+    def step_FillDown(self, b, args, bindings, i, up: bool = False):
+        func = "Table.FillUp" if up else "Table.FillDown"
+        if len(args) != 2:
+            raise Unsupported(f"expected {func}(table, columns)")
+        src = self.table_input(args[0])
+        order = ir.row_order(self.q, src)
+        if order is None:
+            what, sql = ("fill up", "FIRST_VALUE(col) IGNORE NULLS") if up else ("fill down", "LAST_VALUE(col) IGNORE NULLS")
+            raise Unsupported(f"{func}: {FILL_REASON.format(what=what, sql=sql)}")
+        columns = self.text_list(args[1])
+        if not columns:
+            raise Unsupported("fills no columns")
+        twice = next((c for c in columns if columns.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        self.add(b.name, ir.FillDown(columns, order, up), src)
+        return 1
+
+    def step_FillUp(self, b, args, bindings, i):
+        return self.step_FillDown(b, args, bindings, i, up=True)
+
+    def whole_number(self, node: m.Node, what: str, default: int) -> int:
+        """A literal whole number argument, or ``default`` for null."""
+        sign = 1
+        if isinstance(node, m.Unary) and node.op in ("-", "+"):
+            sign, node = (-1 if node.op == "-" else 1), node.operand
+        if isinstance(node, m.Literal) and node.kind == "null" and sign == 1:
+            return default
+        if isinstance(node, m.Literal) and node.kind == "number" and isinstance(node.value, int):
+            return sign * node.value
+        raise Unsupported(f"the index {what} must be a whole number, not {node.raw}")
+
     def step_FirstN(self, b, args, bindings, i):
         src = self.table_input(args[0])
         n = args[1]
@@ -434,11 +722,61 @@ class _Converter:
         return 1
 
     def step_Distinct(self, b, args, bindings, i):
-        src = self.table_input(args[0])
+        if not 1 <= len(args) <= 2:
+            raise Unsupported("expected Table.Distinct(table, columns)")
+        if len(args) == 1:
+            self.add(b.name, ir.Distinct(), self.table_input(args[0]))
+            return 1
+        source = args[0]
+        if _func_name(source) == "Table.Buffer" and len(source.args) == 1:
+            source = source.args[0]  # Table.Distinct(Table.Buffer(#"Sorted Rows"), …): what pbt writes back
+        src = self.table_input(source)
+        columns = self.distinct_columns(args[1])
+        order = ir.row_order(self.q, src)
+        if order is None:
+            raise Unsupported(f"Table.Distinct: {DISTINCT_REASON}")
+        buffer = self.buffer_step(source) if source is args[0] else None
+        if source is args[0] and buffer is None:
+            self.q.warnings.append(f"{b.name}: {UNBUFFERED_WARNING}")
+        elif buffer is not None:  # not dropped after all: pbt writes it back, inside the Table.Distinct
+            self.q.warnings = [w for w in self.q.warnings if w != f"{buffer}: {BUFFER_DROPPED}"]
+        self.add(b.name, ir.DistinctBy(columns, order), src)
+        return 1
+
+    def buffer_step(self, node: m.Node) -> str | None:
+        """The Table.Buffer step ``node`` names (perhaps through other names for it), or None."""
+        name = node.name if isinstance(node, m.Ident) else None
+        while name in self.aliases:
+            b = self.bindings.get(name)
+            if b is not None and _func_name(b.expr) == "Table.Buffer":
+                return name
+            name = self.aliases[name]
+        return None
+
+    def distinct_columns(self, node: m.Node) -> list[str]:
+        """The columns Table.Distinct compares: "a" or {"a", "b"}; comparers are refused."""
+        if isinstance(node, m.ListExpr) and any(not (isinstance(x, m.Literal) and x.kind == "text") for x in node.items):
+            raise Unsupported("Table.Distinct with a comparer (such as Comparer.OrdinalIgnoreCase) is not supported "
+                              "yet; pbt compares the columns exactly, as Power Query does by default")
+        columns = self.text_list(node)
+        if not columns:
+            raise Unsupported("Table.Distinct on no columns")
+        twice = next((c for c in columns if columns.count(c) > 1), None)
+        if twice is not None:
+            raise Unsupported(f"lists the column {twice} twice")
+        return columns
+
+    def step_Combine(self, b, args, bindings, i):
         if len(args) > 1:
-            raise Unsupported("removing duplicates on selected columns keeps the first row of each group, "
-                              "which depends on row order; SQL needs ROW_NUMBER() with an explicit ordering")
-        self.add(b.name, ir.Distinct(), src)
+            raise Unsupported("Table.Combine with an explicit column list is not supported yet")
+        if not isinstance(args[0], m.ListExpr):
+            raise Unsupported("Table.Combine needs a literal list of tables, e.g. {#\"Step\", OtherQuery}")
+        items = args[0].items
+        if len(items) < 2:
+            raise Unsupported("Table.Combine of a single table; remove the step or add the other tables")
+        inputs = [self.table_input(t) for t in items]
+        self.add(b.name, ir.Combine(inputs[1:]), inputs[0])
+        self.q.warnings.append(f"{b.name}: {COMBINE_WARNING}")
         return 1
 
     def step_NestedJoin(self, b, args, bindings, i):
@@ -638,8 +976,12 @@ class _Converter:
         raise Unsupported(f"function {fname or node.func.raw} has no SQL translation yet")
 
 
-def m_to_ir(src: str, name: str = "Query") -> ir.Query:
-    """Convert M source text to a plan. Parse errors become a single flag."""
+def m_to_ir(src: str, name: str = "Query", lookup: ColumnLookup | None = None) -> ir.Query:
+    """Convert M source text to a plan. Parse errors become a single flag.
+
+    ``lookup`` gives the columns of other queries in the model, which
+    Table.UnpivotOtherColumns needs when it reads one.
+    """
     try:
         tree = parse(src)
     except MParseError as exc:
@@ -647,4 +989,4 @@ def m_to_ir(src: str, name: str = "Query") -> ir.Query:
         q.flags.append(ir.Flag("(parse)", f"pbt couldn't parse this M: {exc}"))
         q.tail = ir.RawTail(after="", bindings=[], body=src.strip())
         return q
-    return _Converter(name).convert(tree)
+    return _Converter(name, lookup).convert(tree)
