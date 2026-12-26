@@ -199,8 +199,21 @@ the top unchecked item and follows your notes.
       *To check (Lewis):* `Table.SplitColumn` is flagged as "usually doesn't fold", and `Table.Pivot`,
       `Table.Skip` and `Table.AddRankColumn` are left as "pbt can't tell". If you see a Desktop folding
       indicator that says otherwise on SQL Server or Databricks, note it here.
-- [ ] **Column-level lineage (`pbt lineage`):** for each output column, the
-      source table/column it comes from, as text or JSON.
+- [x] **Column-level lineage (`pbt lineage`):** for each output column, the source table and column(s)
+      it comes from and the steps that change it (renames, type changes, computed/transformed columns as
+      SQL, aggregates, fills, index columns, unpivots, appends), as text or `--json` with a kind per column
+      (`direct` / `derived` / `aggregated` / `generated` / `unknown`). References to other queries are
+      followed to their tables (`dbo.Customers.Tier via Customers`); loops stop. `SELECT *` on a table pbt
+      can't see uses the model's TMDL columns, otherwise lists `*`. Raw M sources show their connector
+      (`Excel.Workbook`); columns passing through a raw M tail are marked, and ones only it makes are `unknown`.
+      pbt's temporary names (`__pbt_X`, `c.Name`) are hidden. Works on a model, one `.m`/`.sql` file
+      (`--model`), or a model with edited SQL (`--queries`); `--query` picks queries.
+      *To decide (Lewis):* filters, join keys, sorts and dedups aren't shown, since they change rows, not
+      column values. A `--rows` option could list, per query, the columns that decide which rows survive
+      (e.g. `WHERE Year = 2026`, join on `CustomerID`), which is often what an audit asks. Say if you want it.
+      *To decide (Lewis):* names are Power Query names (`sourceColumn`). When the model renames a column
+      (TMDL `column "Sales Amount"` with `sourceColumn: Amount`), the report could show the model's name too.
+      Say if that would help, e.g. for documenting a model for a client.
 
 ## PySpark → M
 

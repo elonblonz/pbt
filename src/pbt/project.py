@@ -12,6 +12,7 @@ from .columns import ColumnLookup
 from .emit import m as emit_m
 from .emit import pyspark as emit_pyspark
 from .emit import sql as emit_sql
+from .lineage import QueryLineage, Tracer
 from .lint import Linter, QueryLint
 from .m.to_ir import m_to_ir
 from .schema import ModelColumns
@@ -174,3 +175,46 @@ def lint_path(target: Path, model: Path | None = None) -> list[QueryLint]:
         text, _ = compile_sql(text, name, ModelColumns(model) if model else None)
     texts[name] = text
     return [Linter(texts).lint(name)]
+
+
+def _tracer(model: Path | None, queries: Path | None = None) -> tuple[Tracer, ModelColumns | None, list[str]]:
+    """A lineage tracer that follows references into the model's queries, and the names of those queries."""
+    if model is None:
+        return Tracer(), None, []
+    columns = ModelColumns(model, queries)
+    blocks = model_blocks(model)
+    params = {query_name(b, blocks) for b in blocks if b.is_parameter or not b.text.strip()}
+    names = [query_name(b, blocks) for b in blocks if query_name(b, blocks) not in params]
+
+    def plan(name: str) -> ir.Query | None:
+        return columns.plan(name) if name in columns.m and name not in params else None
+
+    def last_refresh(name: str) -> list[str] | None:
+        table = columns.schema.get(name)
+        return table.names if table else None
+
+    return Tracer(plan, columns, last_refresh), columns, names
+
+
+def lineage_path(target: Path, model: Path | None = None, queries: Path | None = None,
+                 only: list[str] | None = None) -> list[QueryLineage]:
+    """Column lineage for every query of a model folder, or for one .m/.pq/.sql file.
+
+    With ``queries``, a query's .sql file there counts instead of its M (as in
+    ``pbt build``). ``only`` limits a model to the named queries.
+    """
+    if target.is_dir():
+        tracer, columns, names = _tracer(target, queries)
+        if only:
+            missing = [n for n in only if n not in names]
+            if missing:
+                raise ValueError(f"no query named {', '.join(repr(n) for n in missing)} in {target}")
+            names = [n for n in names if n in only]
+        return [tracer.query(columns.plan(n)) for n in names]
+    tracer, columns, _ = _tracer(model)
+    text = target.read_text(encoding="utf-8")
+    if target.suffix.lower() == ".sql":
+        q = sql_to_ir(text, target.stem, columns)
+    else:
+        q = m_to_ir(strip_generated_header(text), target.stem, columns)
+    return [tracer.query(q)]

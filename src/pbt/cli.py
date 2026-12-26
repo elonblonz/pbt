@@ -9,7 +9,8 @@ import typer
 
 from . import __version__, ir
 from .lint import QueryLint
-from .project import build_model, check_model, compile_sql, convert_m, import_model, lint_path
+from .lineage import format_lineage
+from .project import build_model, check_model, compile_sql, convert_m, import_model, lineage_path, lint_path
 from .schema import ModelColumns
 
 app = typer.Typer(help="pbt: edit Power Query as Spark SQL or PySpark, and compile it back to M.",
@@ -17,7 +18,7 @@ app = typer.Typer(help="pbt: edit Power Query as Spark SQL or PySpark, and compi
 
 ICONS = {"full": "✔", "ok": "✔", "written": "✎", "partial": "◐", "failed": "✘", "error": "✘",
          "stale": "!", "edited": "!", "skipped": "·", "folds": "✔", "breaks": "!", "no-fold": "·",
-         "unknown": "?"}
+         "unknown": "?", "traced": "✔"}
 
 
 def _report(results) -> None:
@@ -133,6 +134,30 @@ def _lint_report(results: list[QueryLint]) -> None:
     counts = {s: sum(r.status == s for r in results) for s in ("folds", "breaks", "no-fold", "unknown")}
     typer.echo(f"\n{counts['folds']} fold, {counts['breaks']} stop folding, "
                f"{counts['no-fold']} read a source that never folds, {counts['unknown']} unclear.")
+
+
+@app.command()
+def lineage(
+    target: Path = typer.Argument(..., help="A *.SemanticModel folder (or the PBIP project folder), "
+                                            "or one .m/.pq or .sql file."),
+    query: list[str] = typer.Option(None, "--query", "-q", help="Only this query (repeat for more)."),
+    model: Path = typer.Option(None, "--model", help="For a single file: the model its other queries are in."),
+    queries: Path = typer.Option(None, "--queries", help="Use the .sql files in this folder instead of the "
+                                                         "model's M, as pbt build would."),
+    as_json: bool = typer.Option(False, "--json", help="Print the lineage as JSON."),
+) -> None:
+    """Show where each output column comes from: source table and column, and the steps that change it."""
+    try:
+        results = lineage_path(target, model, queries, query or None)
+    except (ir.Unsupported, ValueError, FileNotFoundError) as exc:
+        typer.echo(f"✘ can't trace: {getattr(exc, 'reason', exc)}", err=True)
+        raise typer.Exit(2)
+    if as_json:
+        import json
+        typer.echo(json.dumps([r.as_dict() for r in results], indent=2, ensure_ascii=False))
+    else:
+        for line in format_lineage(results, ICONS):
+            typer.echo(line)
 
 
 @app.command()

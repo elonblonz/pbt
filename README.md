@@ -37,6 +37,9 @@ pbt check MyReport.SemanticModel
 # Find the steps that stop query folding
 pbt lint MyReport.SemanticModel
 
+# Where each column comes from
+pbt lineage MyReport.SemanticModel
+
 # One-off conversions
 pbt convert query.m              # M   -> SQL (flags go to stderr)
 pbt convert query.m --to pyspark # M   -> PySpark
@@ -271,6 +274,33 @@ $ pbt lint MyReport.SemanticModel
 - `pbt lint queries/Sales.sql` lints the M that a SQL file compiles to, and `pbt lint query.m --model MyReport.SemanticModel` lints one M file with the model's other queries in view. `--json` prints the findings for other tools.
 - It exits with 1 when a query stops folding, so it can run in CI next to `pbt check`. Note that `pbt build` writes a `Table.Buffer` for `QUALIFY ROW_NUMBER() … = 1` (see *Remove duplicates on selected columns* above), which `pbt lint` reports.
 
+## Column lineage (`pbt lineage`)
+
+`pbt lineage` lists, for every column a query returns, the source table and column it comes from and the steps that change it on the way:
+
+```text
+$ pbt lineage MyReport.SemanticModel --query Sales
+✔ Sales  traced
+    Region  ← dbo.Orders.Region
+                Uppercased: UPPER(Region)
+    Tier    ← dbo.Customers.Tier via Customers
+    Sales   ← dbo.Orders.Sales, dbo.Orders.Discount
+                Added Custom: Sales - Discount AS Net
+                Grouped Rows: SUM(Net) AS Sales
+                Changed Type: type DECIMAL(19,4)
+    Orders  ← no source column
+                Grouped Rows: COUNT(*) AS Orders
+```
+
+- **References are followed:** `Tier` comes from the **Customers** query, which reads `dbo.Customers`, so the origin is `dbo.Customers.Tier via Customers`. Queries that refer to each other in a loop stop at the query that closes the loop.
+- **What's listed:** renames, type changes, computed and transformed columns (as SQL), aggregates, fill down/up, index columns, unpivots and appends. Filters, sorts, joins and removing duplicates change which rows there are, not what a column holds, so they aren't listed.
+- **Kinds** (in `--json`): `direct` (the same values, perhaps renamed or retyped), `derived` (computed from one or more columns), `aggregated`, `generated` (no source column: an index, a constant, a row count) and `unknown`.
+- **Columns pbt can't list:** on `SELECT *` from a database table, pbt uses the columns the model's TMDL lists for the query (as of the last refresh). Without them it lists the columns the query names, and `*` for the rest.
+- **Raw M:** columns from Excel, CSV and other raw M sources show the connector and step they come from. When a query ends in raw M (a step pbt can't translate), columns are traced from the last step pbt understands, and marked as passing through raw M that may change them; columns only the raw M makes are `unknown`.
+- The temporary names `pbt build` uses on tables it can't see (`__pbt_Region`, `c.Name`) are left out; you see the final names.
+- `pbt lineage queries/Sales.sql --model MyReport.SemanticModel` traces one file; `--queries queries` traces a model with your edited SQL in place of its M, as `pbt build` would. `--query` (repeatable) picks queries, `--json` prints everything for other tools.
+- Names are Power Query's column names, which is what the model's `sourceColumn` holds; a column renamed in the model itself shows under its Power Query name.
+
 ## Azure DevOps
 
 ```yaml
@@ -297,7 +327,8 @@ src/pbt/
   emit/pyspark.py  plan -> PySpark (output only for now)
   tmdl.py          find/replace M in TMDL partitions and expressions, read column definitions
   lint.py          which steps stop query folding, and why
-  project.py       import / build / check / lint
+  lineage.py       where each output column comes from
+  project.py       import / build / check / lint / lineage
 ```
 
 ## Development
@@ -316,5 +347,4 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
 - PySpark → M (read PySpark DataFrame chains back in)
-- Column-level lineage
 - External Tools button for Power BI Desktop

@@ -89,10 +89,11 @@ class ModelColumns:
         if name not in self.known:
             self.known[name] = None  # a query that (wrongly) refers back to itself
             table = self.schema.get(name)
-            self.known[name] = query_columns(self._plan(name), self, table.names if table else None)
+            self.known[name] = query_columns(self.plan(name), self, table.names if table else None)
         return self.known[name]
 
-    def _plan(self, name: str) -> ir.Query:
+    def plan(self, name: str) -> ir.Query:
+        """The plan of query ``name``: from its .sql file when there is one, otherwise from its M."""
         path = self.sql.get(safe_filename(name))
         if path is not None:
             try:
