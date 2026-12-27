@@ -1,7 +1,9 @@
 """Shared plan -> PySpark DataFrame code.
 
 Each Power Query step becomes one DataFrame variable named after the step.
-Output only for now: reading PySpark back into M is on the roadmap.
+``pbt:`` comments keep what M needs that the code doesn't say (the connection,
+step names the variable names can't spell), so ``pyspark/to_ir.py`` can read
+the simple steps back.
 """
 
 from __future__ import annotations
@@ -44,6 +46,17 @@ def lit(v: ir.Lit) -> str:
     return f"F.lit({v.value!r})"
 
 
+def receiver(e: ir.Expr) -> str:
+    """A Column expression that a method is called on, or that ``-`` applies to.
+
+    A method binds tighter than any operator, so ``(a - b).cast(...)`` and ``-(a + 1)``
+    need their brackets.
+    """
+    text = col(e)
+    compound = isinstance(e, (ir.BinOp, ir.Not)) or (isinstance(e, ir.Call) and e.name == "neg")
+    return f"({text})" if compound and not text.startswith("F.concat") else text
+
+
 def col(e: ir.Expr, parent: int = 0) -> str:
     """A Column expression."""
     if isinstance(e, ir.Col):
@@ -65,9 +78,9 @@ def col(e: ir.Expr, parent: int = 0) -> str:
     if isinstance(e, ir.Not):
         return f"~({col(e.operand)})"
     if isinstance(e, ir.IsNull):
-        return f"{col(e.operand, 9)}.{'isNotNull' if e.negated else 'isNull'}()"
+        return f"{receiver(e.operand)}.{'isNotNull' if e.negated else 'isNull'}()"
     if isinstance(e, ir.Cast):
-        return f"{col(e.operand, 9)}.cast({SPARK_TYPES[e.type]!r})"
+        return f"{receiver(e.operand)}.cast({SPARK_TYPES[e.type]!r})"
     if isinstance(e, ir.Case):
         parts = []
         node: ir.Expr = e
@@ -76,12 +89,12 @@ def col(e: ir.Expr, parent: int = 0) -> str:
             node = node.else_
         return "F" + "".join(parts) + f".otherwise({col(node)})"
     if isinstance(e, ir.InList):
-        return f"{col(e.operand, 9)}.isin({', '.join(repr(i.value) if isinstance(i, ir.Lit) else col(i) for i in e.items)})"
+        return f"{receiver(e.operand)}.isin({', '.join(repr(i.value) if isinstance(i, ir.Lit) else col(i) for i in e.items)})"
     if isinstance(e, ir.Call):
         a = [col(x) for x in e.args]
         n = e.name
         if n in ("contains", "startswith", "endswith"):
-            return f"{col(e.args[0], 9)}.{n}({a[1]})"
+            return f"{receiver(e.args[0])}.{n}({a[1]})"
         if n == "left":
             return f"F.substring({a[0]}, 1, {_int(e.args[1])})"
         if n == "right":
@@ -93,7 +106,7 @@ def col(e: ir.Expr, parent: int = 0) -> str:
         if n in ("round", "bround"):
             return f"F.{n}({a[0]}, {_int(e.args[1])})"
         if n == "neg":
-            return f"-{col(e.args[0], 9)}"
+            return f"-{receiver(e.args[0])}"
         if n == "date_add":
             return f"F.date_add({a[0]}, {_int(e.args[1]) if isinstance(e.args[1], ir.Lit) else a[1]})"
         if n == "length":
@@ -168,9 +181,47 @@ REORDER_HELPER = [
 ]
 
 
+def table_name(q: ir.Query, op: ir.SourceTable | ir.SourceQuery) -> str:
+    """What ``spark.table`` reads: ``dbo.Orders``, ``main.sales.orders``, or another query's name.
+
+    A part that isn't a plain word goes in backticks, as Spark needs.
+    """
+    if isinstance(op, ir.SourceQuery):
+        return ir.dotted(op.name)
+    return ir.dotted(op.catalog, op.schema, op.table)
+
+
+def header(q: ir.Query, names: dict[str, str]) -> list[str]:
+    """``pbt:`` lines for what the code doesn't say: the connection, and step names a variable can't spell."""
+    out = []
+    if q.connection:
+        out.append(f"# pbt:connection {q.connection}")
+    if ir.is_lakehouse(q.connection) and any(
+            isinstance(s.op, ir.SourceTable) and s.op.schema is None for s in q.steps):
+        out.append("# pbt:lakehouse no-schemas")
+    views = []
+    for s in q.steps:
+        if isinstance(s.op, ir.SourceTable) and s.op.kind == "View" and s.op.dotted not in views:
+            views.append(s.op.dotted)
+    out += [f"# pbt:view {v}" for v in views]
+    for s in q.steps:
+        if not isinstance(s.op, ir.SOURCE_OPS) and step_name(names[s.name]) != s.name:
+            out.append(f"# pbt:name {names[s.name]} = {s.name}")
+    return out
+
+
+def step_name(variable: str) -> str:
+    """The step name pbt reads a variable as when no ``pbt:name`` line says otherwise."""
+    return " ".join(w[:1].upper() + w[1:] for w in variable.split("_") if w) or variable
+
+
 def emit(q: ir.Query) -> str:
     names: dict[str, str] = {}
-    out = [f"# pbt: query {q.name!r}. Each variable is one Power Query step.",
+    for step in q.steps:
+        var(step.name, names)
+    out = [f"# pbt: query {q.name!r}. Each variable is one Power Query step; `pbt build` compiles simple "
+           "steps back to M.",
+           *header(q, names),
            "from pyspark.sql import functions as F", ""]
     for f in q.flags:
         out.append(f"# pbt:flag {' '.join(str(f).split())}")
@@ -179,7 +230,7 @@ def emit(q: ir.Query) -> str:
     if q.flags or q.warnings:
         out.append("")
     if any(isinstance(s.op, (ir.AddIndex, ir.FillDown, ir.DistinctBy)) for s in q.steps):
-        out[1:2] = ["from pyspark.sql import Window, functions as F"]
+        out[out.index("from pyspark.sql import functions as F")] = "from pyspark.sql import Window, functions as F"
     if any(isinstance(s.op, ir.ReorderColumns) for s in q.steps):
         out += REORDER_HELPER
     for step in q.steps:
@@ -187,9 +238,9 @@ def emit(q: ir.Query) -> str:
         src = names.get(step.input) if step.input else None
         op = step.op
         if isinstance(op, ir.SourceTable):
-            line = f"spark.table({op.dotted!r})"
+            line = f"spark.table({table_name(q, op)!r})"
         elif isinstance(op, ir.SourceQuery):
-            line = f"spark.table({op.name!r})  # Power Query query {op.name!r}: point this at its table"
+            line = f"spark.table({table_name(q, op)!r})  # Power Query query {op.name!r}: point this at its table"
         elif isinstance(op, ir.SourcePrelude):
             out.append("# Source steps kept as Power Query M:")
             out.extend("#   " + l for b in op.bindings for l in b.splitlines())

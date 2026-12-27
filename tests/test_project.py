@@ -135,3 +135,58 @@ def test_databricks_table_import_build_check(project):
     assert 'sales_Schema{[Name="v_customers",Kind="View"]}[Data]' in tmdl
     assert "each [order_year] >= 2025" in tmdl
     assert run("check", "Sample.SemanticModel").exit_code == 0
+
+
+def test_build_and_check_from_pyspark(project):
+    r = run("import", "Sample.SemanticModel", "--lang", "pyspark", "--out", "pyspark")
+    assert r.exit_code == 0, r.output
+    # Sales joins and groups, and Sales Targets keeps raw M: pbt can't read those back from PySpark yet.
+    (project / "pyspark" / "Sales.py").unlink()
+    (project / "pyspark" / "Sales Targets.py").unlink()
+    py = project / "pyspark" / "Customers.py"
+    text = py.read_text()
+    assert "# pbt:connection Sql.Database(\"srv\", \"db\")" in text
+    py.write_text(text.replace("F.lit('Test')", "F.lit('Demo')"))
+
+    r = run("build", "Sample.SemanticModel", "--queries", "pyspark")
+    assert r.exit_code == 0, r.output
+    expressions = (project / "Sample.SemanticModel/definition/expressions.tmdl").read_text()
+    assert "// pbt:generated from pyspark/Customers.py" in expressions
+    assert 'Text.StartsWith([Name], "Demo") = false' in expressions
+    assert '#"Removed Other Columns" = Table.SelectColumns(dbo_Customers, {"CustomerID", "Name", "Tier"})' in expressions
+    assert run("check", "Sample.SemanticModel", "--queries", "pyspark").exit_code == 0
+
+    py.write_text(py.read_text().replace("'Demo'", "'Example'"))
+    r = run("check", "Sample.SemanticModel", "--queries", "pyspark")
+    assert r.exit_code == 1 and "stale" in r.output
+
+    (project / "pyspark" / "Customers.sql").write_text("SELECT * FROM dbo.Customers")
+    r = run("build", "Sample.SemanticModel", "--queries", "pyspark")
+    assert r.exit_code == 1 and "both Customers.sql and Customers.py" in r.output
+
+
+def test_pyspark_that_cant_be_read_back_is_an_error_not_a_change(project):
+    run("import", "Sample.SemanticModel", "--lang", "pyspark", "--out", "pyspark")
+    before = (project / "Sample.SemanticModel/definition/tables/Sales.tmdl").read_text()
+    r = run("build", "Sample.SemanticModel", "--queries", "pyspark")
+    assert r.exit_code == 1
+    assert ".join(" in r.output and "can't be read back" in r.output
+    assert (project / "Sample.SemanticModel/definition/tables/Sales.tmdl").read_text() == before
+
+
+def test_convert_lint_and_lineage_read_pyspark(project, tmp_path):
+    code = ('# pbt:connection Sql.Database("srv", "db")\nfrom pyspark.sql import functions as F\n'
+            'orders = spark.table("dbo.Orders")\n'
+            'kept = orders.filter(F.col("Qty") > 0).withColumn("Net", F.col("Sales") - F.col("Discount"))\n')
+    (tmp_path / "q.py").write_text(code)
+    r = run("convert", str(tmp_path / "q.py"))
+    assert r.exit_code == 0, r.output
+    assert 'Kept = Table.AddColumn(#"Filtered Rows", "Net", each [Sales] - [Discount])' in r.output
+    assert run("convert", str(tmp_path / "q.py"), "--to", "sql").exit_code != 0
+    r = run("lint", str(tmp_path / "q.py"))
+    assert r.exit_code == 0 and "folds" in r.output, r.output
+    r = run("lineage", str(tmp_path / "q.py"))
+    assert r.exit_code == 0 and "Sales" in r.output and "Discount" in r.output, r.output
+    (tmp_path / "bad.py").write_text(code + "x = kept.groupBy('Region').count()\n")
+    r = run("convert", str(tmp_path / "bad.py"))
+    assert r.exit_code == 1 and "line 5" in r.output

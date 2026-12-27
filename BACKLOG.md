@@ -217,8 +217,23 @@ the top unchecked item and follows your notes.
 
 ## PySpark → M
 
-- [ ] **Parse simple DataFrame chains:** `spark.table`, `filter/where`,
-      `select`, `withColumn`, `withColumnRenamed`, `drop`.
+- [x] **Parse simple DataFrame chains:** `spark.table` / `spark.read.table`, `filter/where` (Column or SQL
+      string), `select` (with `.alias`), `withColumn`, `withColumns`, `withColumnRenamed`, `drop`, and the
+      usual Column expressions (`F.col`, `F.lit`, `df["c"]`, operators, `F.when`, `.isin`, `.cast`, `.between`,
+      text/number/date functions, `F.expr("…")`). New `pbt/pyspark/to_ir.py` turns each method call into one Spark
+      SQL CTE and hands it to the SQL compiler, so PySpark gets exactly the steps and checks SQL gets (a
+      DataFrame method and its SQL run the same in Spark). Errors name the line. `pbt convert q.py`, `pbt build
+      --queries pyspark/`, `pbt check`, `pbt lint q.py` and `pbt lineage q.py` all read `.py` files; `build` refuses
+      a folder with both `X.sql` and `X.py`. The PySpark view now writes `# pbt:connection` / `view` /
+      `lakehouse` lines and `# pbt:name var = Step name` where the variable can't spell the step, and is a
+      fixpoint (M → PySpark → M → PySpark) for queries using these steps. Files with a raw-M tail are refused
+      with a hint to edit the SQL view. `display(df)` / `df.show()` lines are skipped.
+      *To decide (Lewis):* a variable assigned once names its step (`filtered_rows` → *Filtered Rows*);
+      hand-written `df = df.filter(…)` gets Desktop's names (*Filtered Rows*, *Renamed Columns*…). If you'd
+      rather hand-written code always got Desktop's names, say so.
+      *To decide (Lewis):* on a database table pbt can't see, `withColumn("Region", F.upper("City"))` is read as
+      an add (Spark would replace an existing `Region`; the M then fails at refresh, loudly). A warning on each
+      such step is possible but would fire on most Desktop "Added Custom" steps on a database table.
 - [ ] **PySpark `groupBy().agg()`, `join`, `orderBy`, `limit`, `distinct`.**
 
 ## Fixed along the way
@@ -252,6 +267,12 @@ the top unchecked item and follows your notes.
       key (`SELECT Region AS R … HAVING R = 'x'`); an alias in a different case or one
       that isn't in the query (`C.Tier`, `x.Tier`); `USING` on a key from an earlier join.
 - [x] `WITH` inside a subquery was silently dropped. Now refused, with a hint to move it.
+
+- [x] The PySpark view put brackets in the wrong place around methods: `-([Sales] + 1)` came out as
+      `-F.col('Sales') + 1`, and a typed added column as `F.col('Sales') - F.col('Discount').cast('double')`
+      (the cast applied to `Discount` only). Now `-(…)`, `(…).cast(…)`, `(…).isNull()` and so on.
+- [x] The PySpark view wrote `spark.table('dbo.Order Lines')` and `spark.table('Sales Targets')`, which Spark
+      can't read; names that aren't plain words now go in backticks.
 
 ## Desktop integration
 

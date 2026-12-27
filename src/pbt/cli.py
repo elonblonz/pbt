@@ -10,7 +10,7 @@ import typer
 from . import __version__, ir
 from .lint import QueryLint
 from .lineage import format_lineage
-from .project import build_model, check_model, compile_sql, convert_m, import_model, lineage_path, lint_path
+from .project import build_model, check_model, compile_query, convert_m, import_model, lineage_path, lint_path
 from .schema import ModelColumns
 
 app = typer.Typer(help="pbt: edit Power Query as Spark SQL or PySpark, and compile it back to M.",
@@ -31,7 +31,7 @@ def _report(results) -> None:
 
 @app.command()
 def convert(
-    file: Path = typer.Argument(..., help="A .m/.pq file (M -> SQL/PySpark) or a .sql file (SQL -> M)."),
+    file: Path = typer.Argument(..., help="A .m/.pq file (M -> SQL/PySpark), or a .sql or .py (PySpark) file (-> M)."),
     to: str = typer.Option(None, "--to", help="sql | pyspark | m (default: sql for M input, m for SQL input)."),
     name: str = typer.Option(None, "--name", help="Query name (default: the file name)."),
     model: Path = typer.Option(None, "--model", help="A *.SemanticModel folder to look up other queries' columns in "
@@ -41,11 +41,12 @@ def convert(
     """Convert one query file and print the result."""
     text = file.read_text(encoding="utf-8")
     qname = name or file.stem
-    if file.suffix.lower() == ".sql":
+    if file.suffix.lower() in (".sql", ".py"):
         if to not in (None, "m"):
-            raise typer.BadParameter("SQL input can only be converted to M")
+            raise typer.BadParameter(f"{'SQL' if file.suffix.lower() == '.sql' else 'PySpark'} input can only be "
+                                     "converted to M")
         try:
-            m_text, q = compile_sql(text, qname, ModelColumns(model) if model else None)
+            m_text, q = compile_query(file, text, qname, ModelColumns(model) if model else None)
             typer.echo(m_text)
             for w in q.warnings:
                 typer.echo(f"! {w}", err=True)
@@ -80,7 +81,7 @@ def import_(
 @app.command()
 def build(
     model: Path = typer.Argument(..., help="A *.SemanticModel folder (or the PBIP project folder)."),
-    queries: Path = typer.Option(Path("queries"), "--queries", help="Folder of .sql query files."),
+    queries: Path = typer.Option(Path("queries"), "--queries", help="Folder of .sql (or PySpark .py) query files."),
 ) -> None:
     """Compile query files to M and write them into the model's TMDL."""
     results = build_model(model, queries)
@@ -106,7 +107,7 @@ def check(
 @app.command()
 def lint(
     target: Path = typer.Argument(..., help="A *.SemanticModel folder (or the PBIP project folder), "
-                                            "or one .m/.pq or .sql file."),
+                                            "or one .m/.pq, .sql or .py (PySpark) file."),
     model: Path = typer.Option(None, "--model", help="For a single file: the model its other queries are in."),
     as_json: bool = typer.Option(False, "--json", help="Print the findings as JSON."),
 ) -> None:
@@ -139,7 +140,7 @@ def _lint_report(results: list[QueryLint]) -> None:
 @app.command()
 def lineage(
     target: Path = typer.Argument(..., help="A *.SemanticModel folder (or the PBIP project folder), "
-                                            "or one .m/.pq or .sql file."),
+                                            "or one .m/.pq, .sql or .py (PySpark) file."),
     query: list[str] = typer.Option(None, "--query", "-q", help="Only this query (repeat for more)."),
     model: Path = typer.Option(None, "--model", help="For a single file: the model its other queries are in."),
     queries: Path = typer.Option(None, "--queries", help="Use the .sql files in this folder instead of the "

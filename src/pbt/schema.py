@@ -80,7 +80,9 @@ class ModelColumns:
         blocks = model_blocks(model)
         self.m = {query_name(b, blocks): b.text for b in blocks}
         self.schema = read_schema(model)
-        self.sql = {p.stem: p for p in queries.glob("*.sql")} if queries else {}
+        # A .sql file counts before a .py file of the same name, as in pbt build (which refuses to build both).
+        self.sql = {p.stem: p for p in sorted(queries.glob("*.py"))} if queries else {}
+        self.sql.update({p.stem: p for p in queries.glob("*.sql")} if queries else {})
         self.known: dict[str, list[str] | None] = {}
 
     def __call__(self, name: str) -> list[str] | None:
@@ -97,6 +99,10 @@ class ModelColumns:
         path = self.sql.get(safe_filename(name))
         if path is not None:
             try:
+                if path.suffix == ".py":
+                    from .pyspark.to_ir import pyspark_to_ir  # it imports the SQL frontend, which imports this
+
+                    return pyspark_to_ir(path.read_text(encoding="utf-8"), name, self)
                 return sql_to_ir(path.read_text(encoding="utf-8"), name, self)
             except (ir.Unsupported, ValueError):
                 pass  # pbt build reports it and leaves the M as it was

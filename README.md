@@ -1,6 +1,6 @@
 # pbt
 
-Edit Power Query as **Spark SQL** (or read it as **PySpark**), and compile it back to **M** inside your PBIP/TMDL project.
+Edit Power Query as **Spark SQL** or **PySpark**, and compile it back to **M** inside your PBIP/TMDL project. (PySpark reads back filters, column selection, added, changed, renamed and removed columns so far; joins and grouping are next.)
 
 ```text
 existing M in .tmdl ──pbt import──▶ queries/*.sql ──you edit──▶ pbt build ──▶ M back in .tmdl
@@ -26,10 +26,11 @@ Python 3.10+. Dependencies: `sqlglot` (SQL parsing) and `typer` (CLI). pbt only 
 ```bash
 # 1. Pull every query out of a PBIP semantic model
 pbt import MyReport.SemanticModel            # -> queries/*.sql
-pbt import MyReport.SemanticModel --lang pyspark --out pyspark/   # read-only PySpark view
+pbt import MyReport.SemanticModel --lang pyspark --out pyspark/   # PySpark view (see below)
 
 # 2. Edit queries/Sales.sql, then compile back into the TMDL
 pbt build MyReport.SemanticModel
+pbt build MyReport.SemanticModel --queries pyspark/   # ...or from PySpark files
 
 # 3. In CI: fail if generated M is stale or was edited by hand
 pbt check MyReport.SemanticModel
@@ -44,6 +45,7 @@ pbt lineage MyReport.SemanticModel
 pbt convert query.m              # M   -> SQL (flags go to stderr)
 pbt convert query.m --to pyspark # M   -> PySpark
 pbt convert query.sql            # SQL -> M
+pbt convert query.py             # PySpark -> M
 pbt convert query.sql --model MyReport.SemanticModel   # look up other queries' columns, for joins
 pbt convert query.m --model MyReport.SemanticModel     # ...and for unpivoting the other columns of a query
 ```
@@ -203,6 +205,30 @@ gold_orders      = gold_Schema{[Id = "orders", ItemKind = "Table"]}[Data],
 - The IDs can be parameters (`{[workspaceId = WorkspaceId]}`), or names (`workspaceName`, `lakehouseName`). pbt keeps whatever is there.
 - A query that reads from two lakehouses, or from `Files`, keeps its source steps as raw M.
 
+## PySpark
+
+`pbt import --lang pyspark` writes each query as PySpark DataFrame code, one variable per Power Query step. Simple steps read back into M, so you can edit them and run `pbt build --queries pyspark/`:
+
+```python
+# pbt: query 'Customers'. Each variable is one Power Query step; `pbt build` compiles simple steps back to M.
+# pbt:connection Sql.Database("srv", "db")
+# pbt:name keep_gold = Keep gold
+from pyspark.sql import functions as F
+
+dbo_customers = spark.table('dbo.Customers')
+removed_other_columns = dbo_customers.select('CustomerID', 'Name', 'Tier')
+keep_gold = removed_other_columns.filter(F.col('Tier') == 'Gold')
+
+result = keep_gold
+```
+
+- **What reads back:** `spark.table(...)` (or `spark.read.table`), `filter` / `where` (a Column or a SQL string), `select` (names, columns, `.alias(...)`), `withColumn`, `withColumns`, `withColumnRenamed` and `drop`. Expressions: `F.col`, `F.lit`, `df["col"]`, the usual operators (`&`, `|`, `~`, comparisons, arithmetic), `F.when(...).otherwise(...)`, `.isNull()`, `.isNotNull()`, `.isin(...)`, `.between(...)`, `.cast(...)` (type names or `pyspark.sql.types` classes), `.contains` / `.startswith` / `.endswith` / `.like`, `F.upper`, `F.lower`, `F.trim`, `F.length`, `F.abs`, `F.round`, `F.bround`, `F.substring`, `F.concat`, `F.concat_ws`, `F.coalesce`, `F.replace`, `F.year` / `F.month` / `F.dayofmonth`, `F.date_add`, `F.to_date(F.lit('2026-01-31'))`, and `F.expr("…")` with Spark SQL inside. `groupBy`, `join`, `orderBy`, `limit`, `distinct`, unions and windows are next on the backlog; until then pbt names the line it can't read. So does a file that keeps steps as raw M: edit its SQL view instead.
+- **How:** each method call becomes one Spark SQL CTE, which goes through the same compiler as hand-written SQL. A DataFrame method and its SQL run the same way in Spark, so PySpark gets the same Power Query steps and the same checks (and some messages speak SQL).
+- **Step names:** a variable assigned once names its step: `filtered_rows` becomes *Filtered Rows*. Names a variable can't spell are kept in `# pbt:name variable = Step name` lines. Steps earlier in a chain, and a variable assigned again and again (`df = df.filter(...)`), get the names Power Query's UI would use (*Filtered Rows*, *Renamed Columns*…). The query returns `result`, or else the last DataFrame assigned.
+- **Tables:** `spark.table('dbo.Orders')` reads a table through the `# pbt:connection` line; a bare name, `spark.table('Customers')`, is another query in the model (in a lakehouse without schemas, a bare name is a table unless the model has a query by that name, or the line says `# Power Query query`). Names with spaces go in backticks: ``spark.table('`Sales Targets`')``. `display(df)` and `df.show()` lines are skipped, so notebook code can be pasted in.
+- **`withColumn`** replaces a column that's there and adds one that isn't. pbt knows a column is there when its value reads it, or the earlier steps or the model show it. On a database table pbt can't see, `withColumn("Region", …)` without reading `Region` is an add, which fails the refresh if the table already has a `Region`.
+- `drop` and `withColumnRenamed` of a column that isn't there do nothing in Spark; in Power Query the step fails at refresh.
+
 ## What converts
 
 | Power Query | SQL |
@@ -324,7 +350,8 @@ src/pbt/
   schema.py        column names and types from TMDL, and lookup by query name
   emit/sql.py      plan -> Spark SQL (one CTE per step)
   emit/m.py        plan -> M
-  emit/pyspark.py  plan -> PySpark (output only for now)
+  emit/pyspark.py  plan -> PySpark
+  pyspark/to_ir.py PySpark DataFrame code -> plan (each method call becomes one SQL CTE, then sql/to_ir.py)
   tmdl.py          find/replace M in TMDL partitions and expressions, read column definitions
   lint.py          which steps stop query folding, and why
   lineage.py       where each output column comes from
@@ -346,5 +373,5 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
-- PySpark → M (read PySpark DataFrame chains back in)
+- PySpark → M: `groupBy().agg()`, `join`, `orderBy`, `limit`, `distinct` (filters, `select`, `withColumn`, renames and `drop` read back already)
 - External Tools button for Power BI Desktop

@@ -15,6 +15,7 @@ from .emit import sql as emit_sql
 from .lineage import QueryLineage, Tracer
 from .lint import Linter, QueryLint
 from .m.to_ir import m_to_ir
+from .pyspark.to_ir import pyspark_to_ir
 from .schema import ModelColumns
 from .sql.to_ir import sql_to_ir
 from .tmdl import MBlock, model_blocks, query_name, safe_filename, write_block
@@ -53,6 +54,22 @@ def compile_sql(text: str, name: str | None = None, lookup: ColumnLookup | None 
     return emit_m.emit(q), q
 
 
+def compile_pyspark(text: str, name: str | None = None, lookup: ColumnLookup | None = None) -> tuple[str, ir.Query]:
+    q = pyspark_to_ir(text, name, lookup)
+    try:
+        return emit_m.emit(q), q
+    except ValueError as exc:  # its hints name the SQL view's comment lines
+        raise ValueError(str(exc).replace("-- pbt:", "# pbt:")) from exc
+
+
+def compile_query(path: Path, text: str, name: str | None = None,
+                  lookup: ColumnLookup | None = None) -> tuple[str, ir.Query]:
+    """Compile a .sql or .py query file to M."""
+    if path.suffix.lower() == ".py":
+        return compile_pyspark(text, name, lookup)
+    return compile_sql(text, name, lookup)
+
+
 def import_model(model: Path, out_dir: Path, lang: str = "sql", force: bool = False) -> list[Result]:
     blocks = model_blocks(model)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -74,13 +91,18 @@ def import_model(model: Path, out_dir: Path, lang: str = "sql", force: bool = Fa
     return results
 
 
+def query_files(queries: Path) -> list[Path]:
+    """The query files ``pbt build`` reads: SQL, and PySpark that pbt can read back."""
+    return sorted([*queries.glob("*.sql"), *queries.glob("*.py")], key=lambda p: (p.stem, p.suffix != ".sql"))
+
+
 def _blocks_by_file(blocks: list[MBlock]) -> dict[str, MBlock]:
     return {safe_filename(query_name(b, blocks)): b for b in blocks}
 
 
 def expected_m(sql_path: Path, rel: str, name: str, lookup: ColumnLookup) -> tuple[str, ir.Query]:
     text = sql_path.read_text(encoding="utf-8")
-    m_text, q = compile_sql(text, name, lookup)
+    m_text, q = compile_query(sql_path, text, name, lookup)
     return f"// pbt:generated from {rel} sha256:{source_hash(text)} m:{_m_hash(m_text)}\n{m_text}", q
 
 
@@ -89,10 +111,14 @@ def build_model(model: Path, queries: Path) -> list[Result]:
     by_file = _blocks_by_file(blocks)
     lookup = ModelColumns(model, queries)
     results = []
-    for path in sorted(queries.glob("*.sql")):
+    for path in query_files(queries):
         block = by_file.get(path.stem)
         if block is None:
             results.append(Result(path.stem, "error", [f"no table or expression named {path.stem!r} in the model"]))
+            continue
+        if path.suffix == ".py" and path.with_suffix(".sql").exists():
+            results.append(Result(query_name(block, blocks), "error",
+                                  [f"both {path.with_suffix('.sql').name} and {path.name} are here; keep one"]))
             continue
         name = query_name(block, blocks)
         try:
@@ -118,7 +144,8 @@ def check_model(model: Path, queries: Path) -> list[Result]:
         if not mt:
             continue
         name = query_name(b, blocks)
-        src = queries / (safe_filename(name) + ".sql")
+        ext = ".py" if mt.group("file").lower().endswith(".py") else ".sql"
+        src = queries / (safe_filename(name) + ext)
         if not src.exists():
             results.append(Result(name, "error", [f"generated from {mt.group('file')}, which no longer exists"]))
             continue
@@ -171,8 +198,8 @@ def lint_path(target: Path, model: Path | None = None) -> list[QueryLint]:
     texts = _model_texts(model) if model else {}
     name = target.stem
     text = target.read_text(encoding="utf-8")
-    if target.suffix.lower() == ".sql":
-        text, _ = compile_sql(text, name, ModelColumns(model) if model else None)
+    if target.suffix.lower() in (".sql", ".py"):
+        text, _ = compile_query(target, text, name, ModelColumns(model) if model else None)
     texts[name] = text
     return [Linter(texts).lint(name)]
 
@@ -215,6 +242,8 @@ def lineage_path(target: Path, model: Path | None = None, queries: Path | None =
     text = target.read_text(encoding="utf-8")
     if target.suffix.lower() == ".sql":
         q = sql_to_ir(text, target.stem, columns)
+    elif target.suffix.lower() == ".py":
+        q = pyspark_to_ir(text, target.stem, columns)
     else:
         q = m_to_ir(strip_generated_header(text), target.stem, columns)
     return [tracer.query(q)]
