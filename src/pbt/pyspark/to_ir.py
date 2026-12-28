@@ -40,8 +40,31 @@ _RAW = re.compile(r"^#\s*(?:pbt:raw-m\b|Source steps kept as Power Query M:)", r
 _TYPE = re.compile(r"^\s*([A-Za-z_]+)\s*(\(\s*\d+\s*(?:,\s*\d+\s*)?\))?\s*$")
 
 # DataFrame methods this reader turns into steps.
-METHODS = ("filter", "where", "select", "withColumn", "withColumns", "withColumnRenamed", "drop")
-HINT = "pbt reads filter/where, select, withColumn(s), withColumnRenamed and drop so far"
+GROUP_BY = ("groupBy", "groupby")
+SORT = ("orderBy", "sort")
+DISTINCT = ("distinct", "dropDuplicates", "drop_duplicates")
+UNION = ("unionByName", "union", "unionAll")
+METHODS = ("filter", "where", "select", "withColumn", "withColumns", "withColumnRenamed", "drop", "agg", "join",
+           "limit", *GROUP_BY, *SORT, *DISTINCT, *UNION)
+HINT = ("pbt reads filter/where, select, withColumn(s), withColumnRenamed, drop, groupBy().agg(), join, "
+        "orderBy/sort, limit, distinct and unionByName so far")
+
+# A join's ``how`` (Spark ignores case and underscores: left_outer = leftouter) -> SQL.
+JOIN_KINDS = {
+    "inner": "INNER JOIN",
+    "left": "LEFT JOIN", "leftouter": "LEFT JOIN",
+    "right": "RIGHT JOIN", "rightouter": "RIGHT JOIN",
+    "outer": "FULL OUTER JOIN", "full": "FULL OUTER JOIN", "fullouter": "FULL OUTER JOIN",
+    "anti": "LEFT ANTI JOIN", "leftanti": "LEFT ANTI JOIN",
+}
+
+# Column.asc() and so on (and F.asc(...)): sort descending? None: an order Power Query can't sort in.
+SORT_ORDERS = {"asc": False, "desc": True, "asc_nulls_first": False, "desc_nulls_last": True,
+               "asc_nulls_last": None, "desc_nulls_first": None}
+
+# pyspark.sql.functions aggregates -> SQL. They only work inside .agg(...).
+AGGREGATES = {"sum": "SUM", "avg": "AVG", "mean": "AVG", "min": "MIN", "max": "MAX", "count": "COUNT",
+              "countDistinct": "COUNT", "count_distinct": "COUNT"}
 
 # Spark's type names (DataType.simpleString and the short forms .cast accepts) -> SQL.
 TYPE_NAMES = {
@@ -157,17 +180,26 @@ class _Reader:
         if any(isinstance(n, ast.Name) and n.id == "SparkSession" for n in ast.walk(value)):
             self.spark.add(var)  # spark = SparkSession.builder.getOrCreate()
             return
+        ref = self.chain(value, var)
+        self.frames[var] = ref
+        self.last = ref
+
+    def chain(self, value: ast.expr, var: str | None = None) -> str:
+        """The steps of one DataFrame chain; returns what the SQL calls its result.
+
+        ``var`` names the last step (see ``target``); a chain inside a call (the
+        right-hand side of a join) gets Power Query's names throughout.
+        """
         calls, root = self.unchain(value)
         ref = self.root(root, value)
         i = 0
         while i < len(calls):
             j = self.run_end(calls, i, ref)
             default, body = self.step(calls[i:j], ref)
-            name = (self.target(var) if j == len(calls) else None) or default
+            name = (self.target(var) if var is not None and j == len(calls) else None) or default
             ref = ident(self.add(name, body, calls[i:j]))
             i = j
-        self.frames[var] = ref
-        self.last = ref
+        return ref
 
     def target(self, var: str) -> str | None:
         if var in self.step_names:
@@ -238,6 +270,19 @@ class _Reader:
         """
         method = calls[i].func.attr
         j = i + 1
+        if method in GROUP_BY:
+            return min(i + 2, len(calls))  # groupBy(...) returns grouped data; the next call aggregates it
+        if method in UNION:  # a.unionByName(b).unionByName(c): one Appended Query step, as Desktop writes it
+            while j < len(calls) and calls[j].func.attr == method:
+                j += 1
+            return j
+        if method == "join" and j < len(calls) and calls[j].func.attr == "drop":
+            try:
+                if self.join_drop(calls[i], calls[j], src) is not None:
+                    return j + 1  # dropping the right-hand key, as pbt's PySpark view does
+            except Unsupported:
+                pass  # reported when the join is read
+            return j
         if method == "withColumnRenamed":
             olds, news = set(), set()
             for k in range(i, len(calls)):
@@ -320,6 +365,36 @@ class _Reader:
             olds = ", ".join(ident(a) for a, _ in pairs)
             items = ", ".join(f"{ident(a)} AS {ident(b)}" for a, b in pairs)
             return "Renamed Columns", f"SELECT * EXCEPT ({olds}), {items} FROM {src}"
+        if method in GROUP_BY or method == "agg":
+            return "Grouped Rows", self.group(calls, src)
+        if method in SORT:
+            return "Sorted Rows", f"SELECT * FROM {src} ORDER BY {self.sort_keys(call)}"
+        if method == "limit":
+            if len(call.args) != 1 or call.keywords or not isinstance(call.args[0], ast.Constant) \
+                    or type(call.args[0].value) is not int or call.args[0].value < 0:
+                raise Unsupported(f"line {call.lineno}: .limit() takes a number of rows, written out")
+            return "Kept First Rows", f"SELECT * FROM {src} LIMIT {call.args[0].value}"
+        if method in DISTINCT:
+            subset = list(_flatten(call.args)) + [k.value for k in call.keywords if k.arg == "subset"]
+            if method == "distinct" and (call.args or call.keywords):
+                raise Unsupported(f"line {call.lineno}: .distinct() takes no arguments")
+            if subset and not (len(subset) == 1 and isinstance(subset[0], ast.Constant) and subset[0].value is None):
+                raise Unsupported(
+                    f"line {call.lineno}: .{method}({self.args(call)}) keeps any one row of each group, which "
+                    "Power Query can't promise to match; to say which row, sort and keep the first in SQL "
+                    "(QUALIFY ROW_NUMBER() OVER (PARTITION BY … ORDER BY …) = 1 in the query's SQL view)")
+            return "Removed Duplicates", f"SELECT DISTINCT * FROM {src}"
+        if method in UNION:
+            parts = [src]
+            for c in calls:
+                if len(c.args) != 1 or any(k.arg != "allowMissingColumns" for k in c.keywords):
+                    raise Unsupported(f"line {c.lineno}: .{method}() takes the DataFrame to append")
+                parts.append(self.frame_arg(c.args[0], c))
+            # unionByName matches columns by name, as Table.Combine does; union / unionAll go by position.
+            union = " UNION ALL BY NAME " if method == "unionByName" else " UNION ALL "
+            return "Appended Query", union.join(f"SELECT * FROM {p}" for p in parts)
+        if method == "join":
+            return self.join(calls, src)
         # withColumn / withColumns: add a column, or replace one that's already there.
         items: list[tuple[str, str, set[str]]] = []
         for c in calls:
@@ -367,6 +442,271 @@ class _Reader:
             return self.expr(arg, call), "column"
         raise Unsupported(f"line {arg.lineno}: select({self.snippet(arg)}): name the new column with "
                           ".alias('Name'); Spark would make up a name for it")
+
+    # ------------------------------------------------------------- grouping
+    def group(self, calls: list[ast.Call], src: str) -> str:
+        """``groupBy(keys).agg(F.sum("x").alias("n"), …)``, ``groupBy(keys).count()`` or ``df.agg(…)``."""
+        first = calls[0]
+        keys: list[str] = []
+        agg = first
+        if first.func.attr in GROUP_BY:
+            if first.keywords:
+                raise Unsupported(f"line {first.lineno}: .{first.func.attr}() takes the columns to group by")
+            keys = [self.key(a, first) for a in _flatten(first.args)]
+            if len(calls) < 2:
+                raise Unsupported(f"line {first.lineno}: .{first.func.attr}(…) needs .agg(…) after it")
+            agg = calls[1]
+        method = agg.func.attr
+        if method == "count" and not agg.args and not agg.keywords:
+            items = [f"COUNT(*) AS {ident('count')}"]  # Spark names it count
+        elif method == "agg":
+            if agg.keywords or not agg.args:
+                raise Unsupported(f"line {agg.lineno}: .agg() needs the aggregates, such as F.sum('Sales').alias('Sales')")
+            if any(isinstance(a, ast.Dict) for a in agg.args):
+                raise Unsupported(f"line {agg.lineno}: .agg({{…}}) names its columns sum(Sales) and so on; write "
+                                  ".agg(F.sum('Sales').alias('Sales'), …) to name them")
+            items = [self.aggregate(a) for a in _flatten(agg.args)]
+        elif method in ("sum", "avg", "mean", "min", "max"):
+            raise Unsupported(f"line {agg.lineno}: .{method}(…) names its columns {method}(column); write "
+                              f".agg(F.{method}('column').alias('Name')) to name them")
+        else:
+            raise Unsupported(f"line {agg.lineno}: .{first.func.attr}(…).{method}() can't be read back into Power "
+                              "Query yet; pbt reads .agg(…) and .count() after .groupBy(…)")
+        group = f" GROUP BY {', '.join(keys)}" if keys else ""
+        return f"SELECT {', '.join(keys + items)} FROM {src}{group}"
+
+    def key(self, node: ast.expr, call: ast.Call) -> str:
+        """A column to group by: a name, or ``F.col(…)`` / ``df["…"]``."""
+        if _is_str(node):
+            return ident(self.at(call, spark_column, node.value))
+        e = _Expr(self)
+        if e.is_column(node):
+            return self.expr(node, call, e)
+        raise Unsupported(f"line {node.lineno}: groupBy({self.snippet(node)}): group by columns; add a computed "
+                          "key with .withColumn(…) first")
+
+    def aggregate(self, node: ast.expr) -> str:
+        """One ``.agg`` argument: an aggregate named with ``.alias``."""
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("alias", "name") and _Expr(self).function(node.func) is None):
+            raise Unsupported(f"line {node.lineno}: agg({self.snippet(node)}): name the aggregate with "
+                              ".alias('Name'); Spark would make up a name for it")
+        if len(node.args) != 1 or node.keywords or not _is_str(node.args[0]):
+            raise Unsupported(f"line {node.lineno}: .{node.func.attr}() takes one name")
+        e = _Expr(self)
+        e.aggregates = True
+        return f"{e.sql(node.func.value)} AS {ident(node.args[0].value)}"
+
+    # -------------------------------------------------------------- sorting
+    def sort_keys(self, call: ast.Call) -> str:
+        """``orderBy("a", F.col("b").desc(), F.desc("c"), ascending=…)`` -> ``a, b DESC, c DESC``."""
+        kw = {k.arg: k.value for k in call.keywords}
+        if set(kw) - {"ascending"}:
+            raise Unsupported(f"line {call.lineno}: .{call.func.attr}() takes the columns and ascending=")
+        items = list(_flatten(call.args))
+        if not items:
+            raise Unsupported(f"line {call.lineno}: .{call.func.attr}() needs the columns to sort by")
+        flags = None
+        if "ascending" in kw:
+            asc = kw["ascending"]
+            values = asc.elts if isinstance(asc, (ast.List, ast.Tuple)) else [asc] * len(items)
+            if len(values) != len(items) or not all(
+                    isinstance(v, ast.Constant) and type(v.value) in (bool, int) for v in values):
+                raise Unsupported(f"line {call.lineno}: ascending= takes True/False, or a list of them, one per column")
+            flags = [bool(v.value) for v in values]
+        keys = []
+        for k, node in enumerate(items):
+            direction = None
+            e = _Expr(self)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and e.function(node.func) is None \
+                    and node.func.attr in SORT_ORDERS:
+                if node.args or node.keywords:
+                    raise Unsupported(f"line {node.lineno}: .{node.func.attr}() takes no arguments")
+                direction, node = node.func.attr, node.func.value
+            elif isinstance(node, ast.Call) and e.function(node.func) in SORT_ORDERS:
+                if len(node.args) != 1 or node.keywords:
+                    raise Unsupported(f"line {node.lineno}: F.{e.function(node.func)}() takes one column")
+                direction, node = e.function(node.func), node.args[0]
+            if direction is not None and flags is not None:
+                raise Unsupported(f"line {call.lineno}: give the order with ascending= or with .asc() / .desc(), "
+                                  "not both")
+            if SORT_ORDERS.get(direction, False) is None:
+                raise Unsupported(f"line {call.lineno}: {direction}: Power Query sorts nulls first going up and last "
+                                  "going down; use .asc() or .desc()")
+            desc = SORT_ORDERS[direction] if direction else (flags is not None and not flags[k])
+            text = ident(self.at(call, spark_column, node.value)) if _is_str(node) else self.expr(node, call, e)
+            keys.append(text + (" DESC" if desc else ""))
+        return ", ".join(keys)
+
+    # -------------------------------------------------------------- joining
+    def join(self, calls: list[ast.Call], src: str) -> tuple[str, str]:
+        """``a.join(b, on, how)``, and a ``.drop`` of the right-hand key straight after it (see ``run_end``)."""
+        call = calls[0]
+        other, on, how = self.join_args(call)
+        kind = self.join_kind(how, call)
+        if on is None:
+            raise Unsupported(f"line {call.lineno}: a join without keys (a cross join) has no Power Query merge; "
+                              "give the keys: .join(other, 'CustomerID', 'left')")
+        names = [on] if _is_str(on) else on.elts if isinstance(on, (ast.List, ast.Tuple)) else None
+        if names and all(map(_is_str, names)):
+            right = self.frame_arg(other, call)
+            using = ", ".join(ident(self.at(call, spark_column, n.value)) for n in names)
+            return self.join_name(kind, right), f"SELECT * FROM {src} AS l {kind} {right} AS r USING ({using})"
+        j = self.on_join(call, src, other, on, evaluate=True)
+        dropped = (self.join_drop(call, calls[1], src) or set()) if len(calls) > 1 else set()
+        same = [a for a, b in j.pairs if a == b and b not in dropped]
+        if kind in ("RIGHT JOIN", "FULL OUTER JOIN") and j.mapping is None and same:
+            raise Unsupported(
+                f"line {call.lineno}: this {kind.split()[0].lower()} join returns two columns called {same[0]}, which "
+                "a Power Query merge can't; rename the right-hand one, as in "
+                f"other.select(F.col('{same[0]}').alias('{same[0]}2'), …), and drop it after the join if you "
+                "don't need it")
+        on_sql = " AND ".join(f"l.{ident(a)} = r.{ident(b)}" for a, b in j.pairs)
+        items = ["l.*"]
+        if kind != "LEFT ANTI JOIN":  # an anti join returns the left-hand columns only
+            if j.mapping is not None:
+                items += [f"r.{ident(s)}" + (f" AS {ident(o)}" if o != s else "") for s, o in j.mapping
+                          if o not in dropped]
+            elif dropped:
+                items.append(f"r.* EXCEPT ({', '.join(ident(d) for d in sorted(dropped))})")
+            else:
+                items.append("r.*")
+        return self.join_name(kind, j.right), \
+            f"SELECT {', '.join(items)} FROM {src} AS l {kind} {j.right} AS r ON {on_sql}"
+
+    @staticmethod
+    def join_name(kind: str, right: str) -> str:
+        """The name Power Query's UI gives the step: the expand of the merged table's column."""
+        if kind == "LEFT ANTI JOIN":
+            return "Removed Columns"
+        return "Expanded " + "_".join(ir.split_dotted(right))
+
+    def join_args(self, call: ast.Call) -> tuple[ast.expr, ast.expr | None, str]:
+        if len(call.args) > 3:
+            raise Unsupported(f"line {call.lineno}: .join() takes the other DataFrame, on and how")
+        given = dict(zip(("other", "on", "how"), call.args))
+        for k in call.keywords:
+            if k.arg not in ("other", "on", "how") or k.arg in given:
+                raise Unsupported(f"line {call.lineno}: .join() takes the other DataFrame, on and how")
+            given[k.arg] = k.value
+        if "other" not in given:
+            raise Unsupported(f"line {call.lineno}: .join() needs the DataFrame to join")
+        on = given.get("on")
+        if isinstance(on, ast.Constant) and on.value is None:
+            on = None
+        how = given.get("how")
+        if how is None or (isinstance(how, ast.Constant) and how.value is None):
+            return given["other"], on, "inner"
+        if not _is_str(how):
+            raise Unsupported(f"line {call.lineno}: give how as a string, such as 'left'")
+        return given["other"], on, how.value
+
+    def join_kind(self, how: str, call: ast.Call) -> str:
+        key = how.lower().replace("_", "")
+        if key in ("semi", "leftsemi"):
+            raise Unsupported(f"line {call.lineno}: how={how!r}: a semi join has no Power Query merge; join to the "
+                              "distinct keys instead, other.select('Key').distinct()")
+        if key == "cross":
+            raise Unsupported(f"line {call.lineno}: how={how!r}: a cross join has no Power Query merge")
+        if key not in JOIN_KINDS:
+            raise Unsupported(f"line {call.lineno}: how={how!r}: pbt reads inner, left, right, full (outer) and "
+                              "left_anti joins")
+        return JOIN_KINDS[key]
+
+    def frame_arg(self, node: ast.expr, call: ast.Call) -> str:
+        """A DataFrame given as an argument: a variable, or a chain (which becomes steps of its own)."""
+        node = self.unbroadcast(node)
+        if isinstance(node, ast.Name):
+            if node.id not in self.frames:
+                raise Unsupported(f"line {node.lineno}: {node.id} isn't a DataFrame assigned above")
+            return self.frames[node.id]
+        return self.chain(node)
+
+    def unbroadcast(self, node: ast.expr) -> ast.expr:
+        """``F.broadcast(df)`` is a hint to Spark; the rows are those of ``df``."""
+        if isinstance(node, ast.Call) and _Expr(self).function(node.func) == "broadcast" and len(node.args) == 1:
+            return node.args[0]
+        return node
+
+    def on_join(self, call: ast.Call, src: str, other: ast.expr, on: ast.expr, evaluate: bool) -> _On | None:
+        """A join on a condition: what the right-hand side is, and the pairs of keys.
+
+        pbt's PySpark view joins to ``right.select(F.col("k").alias("__r_k"), …)``: that's read as
+        naming the right-hand columns, not as a step of its own. With ``evaluate=False`` nothing
+        is added, and a right-hand side that would need steps of its own gives None.
+        """
+        other = self.unbroadcast(other)
+        mapping = None
+        right_vars = set()
+        if isinstance(other, ast.Name):
+            if other.id not in self.frames:
+                raise Unsupported(f"line {other.lineno}: {other.id} isn't a DataFrame assigned above")
+            right, right_vars = self.frames[other.id], {other.id}
+        elif isinstance(other, ast.Call) and isinstance(other.func, ast.Attribute) and other.func.attr == "select" \
+                and isinstance(other.func.value, ast.Name) and other.func.value.id in self.frames \
+                and (named := self.renames(other)) is not None:
+            right, right_vars, mapping = self.frames[other.func.value.id], {other.func.value.id}, named
+        elif not evaluate:
+            return None
+        else:
+            root = self.unchain(other)[1]
+            right_vars = {root.id} if isinstance(root, ast.Name) else set()
+            right = self.chain(other)
+        left_root = self.unchain(call.func.value)[1]
+        left_vars = {left_root.id} if isinstance(left_root, ast.Name) else set()
+        sides = _On(right, mapping, [], self, src, left_vars, right_vars)
+        for cond in (on.elts if isinstance(on, (ast.List, ast.Tuple)) else [on]):
+            sides.add(cond)
+        return sides
+
+    def renames(self, select: ast.Call) -> list[tuple[str, str]] | None:
+        """``df.select("a", F.col("b").alias("c"))`` -> [("a", "a"), ("b", "c")]; None if it computes anything."""
+        if select.keywords:
+            return None
+        out = []
+        for arg in _flatten(select.args):
+            name = None
+            if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute) and arg.func.attr in ("alias", "name") \
+                    and _Expr(self).function(arg.func) is None:
+                if len(arg.args) != 1 or arg.keywords or not _is_str(arg.args[0]):
+                    return None
+                arg, name = arg.func.value, arg.args[0].value
+            column = _column_ref(self, arg)
+            if column is None or column[1] == "*":
+                return None
+            out.append((column[1], name or column[1]))
+        return out
+
+    def join_drop(self, join: ast.Call, drop: ast.Call, src: str) -> set[str] | None:
+        """The right-hand columns a ``.drop`` straight after a join on a condition removes, or None.
+
+        Only columns that can't be on the left as well: a right-hand key named for the join
+        (``__r_CustomerID``), a right-hand column the left is known not to have, or one named
+        through the right-hand DataFrame (``customers["CustomerID"]``).
+        """
+        other, on, _ = self.join_args(join)
+        if on is None or _is_str(on) or (isinstance(on, (ast.List, ast.Tuple)) and all(map(_is_str, on.elts))):
+            return None
+        j = self.on_join(join, src, other, on, evaluate=False)
+        if j is None or not drop.args or drop.keywords:
+            return None
+        out = set()
+        for arg in drop.args:
+            if j.mapping is not None and _is_str(arg):
+                outs = {o for _, o in j.mapping}
+                left = self.columns(src)
+                if arg.value not in outs or not (arg.value in j.right_outs or
+                                                 (left.complete and arg.value not in left.names)):
+                    return None
+                out.add(arg.value)
+                continue
+            column = _column_ref(self, arg)
+            if j.mapping is None and column is not None and column[0] is not None and column[0] in j.right_vars \
+                    and column[0] not in j.left_vars:
+                out.add(column[1])
+                continue
+            return None
+        return out
 
     def literal_name(self, node: ast.expr, call: ast.Call) -> str:
         """A column name given as a string (drop, withColumn, withColumnRenamed take it as written)."""
@@ -442,6 +782,7 @@ class _Expr:
     def __init__(self, reader: _Reader):
         self.r = reader
         self.reads: set[str] = set()
+        self.aggregates = False  # inside .agg(...), where F.sum and the like are allowed
 
     def function(self, func: ast.expr) -> str | None:
         """``F.upper`` or ``upper`` (imported from pyspark.sql.functions) -> "upper"."""
@@ -539,6 +880,8 @@ class _Expr:
             if not _is_str(args[0]):
                 raise Unsupported(f"{snippet}: expected a column name in quotes")
             return self.column(spark_column(args[0].value))
+        if name in AGGREGATES:
+            return self.aggregate(name, node)
         if name == "lit":
             arity(1, 1)
             return self._sql(args[0], "literal")
@@ -604,6 +947,25 @@ class _Expr:
                 raise Unsupported(f"{snippet}: give the arguments in order")
             return f"DATE_ADD({self._sql(args[0], 'column')}, {self._sql(args[1], 'literal')})"
         raise Unsupported(f"F.{name} has no Power Query translation yet")
+
+    def aggregate(self, name: str, node: ast.Call) -> str:
+        """``F.sum("Sales")`` -> ``SUM(Sales)``; ``F.count("*")`` and ``F.count(F.lit(1))`` count the rows."""
+        snippet = self.r.snippet(node)
+        if not self.aggregates:
+            raise Unsupported(f"{snippet}: an aggregate only works inside .agg(...), after .groupBy(...)")
+        args = node.args
+        distinct = name in ("countDistinct", "count_distinct")
+        if node.keywords or not args or (len(args) > 1 and not distinct) \
+                or any(isinstance(a, ast.Starred) for a in args):
+            raise Unsupported(f"{snippet}: unexpected arguments")
+        if name == "count" and _counts_rows(self, args[0]):
+            return "COUNT(*)"
+        self.aggregates = False  # no aggregate inside an aggregate
+        try:
+            inner = ", ".join(self._sql(a, "column") for a in args)
+        finally:
+            self.aggregates = True
+        return f"{AGGREGATES[name]}({'DISTINCT ' if distinct else ''}{inner})"
 
     def integer(self, node: ast.expr | None, snippet: str) -> int:
         if isinstance(node, ast.Constant) and type(node.value) is int:
@@ -698,6 +1060,83 @@ class _Expr:
                     return TYPE_CLASSES[cls]
         raise Unsupported(f".cast({self.r.snippet(node)}): pbt knows the types string, double, float, bigint, "
                           "int, decimal(p,s), date, timestamp and boolean (as names or pyspark.sql.types classes)")
+
+
+def _column_ref(reader: _Reader, node: ast.expr) -> tuple[str | None, str] | None:
+    """(DataFrame variable or None, column) for ``"a"``, ``F.col("a")``, ``df["a"]`` or ``df.a``; else None."""
+    if _is_str(node):
+        return None, reader.at(node, spark_column, node.value)
+    if isinstance(node, ast.Call) and _Expr(reader).function(node.func) in ("col", "column") \
+            and len(node.args) == 1 and not node.keywords and _is_str(node.args[0]):
+        return None, reader.at(node, spark_column, node.args[0].value)
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in reader.frames \
+            and _is_str(node.slice):
+        return node.value.id, reader.at(node, spark_column, node.slice.value)
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in reader.frames:
+        return node.value.id, node.attr
+    return None
+
+
+class _On:
+    """The keys of a join on a condition, as (left column, right column) pairs."""
+
+    def __init__(self, right: str, mapping: list[tuple[str, str]] | None, pairs: list[tuple[str, str]],
+                 reader: _Reader, src: str, left_vars: set[str], right_vars: set[str]):
+        self.right, self.mapping, self.pairs = right, mapping, pairs
+        self.r, self.src = reader, src
+        self.left_vars, self.right_vars = left_vars, right_vars
+        self.right_outs: set[str] = set()  # right-hand names (after the select) the condition uses
+
+    def add(self, cond: ast.expr) -> None:
+        if isinstance(cond, ast.BinOp) and isinstance(cond.op, ast.BitAnd):
+            self.add(cond.left)
+            self.add(cond.right)
+            return
+        if not (isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], ast.Eq)):
+            raise Unsupported(f"line {cond.lineno}: join on {self.r.snippet(cond)}: a Power Query merge matches "
+                              "keys that are equal; join on column == column, and filter the rest after the join")
+        a, b = self.side(cond.left, cond), self.side(cond.comparators[0], cond)
+        if a[0] == b[0]:
+            raise Unsupported(f"line {cond.lineno}: join on {self.r.snippet(cond)}: both columns are from the "
+                              f"{'left' if a[0] == 'l' else 'right'}-hand DataFrame")
+        (_, left), (_, right) = (a, b) if a[0] == "l" else (b, a)
+        self.pairs.append((left, right))
+
+    def side(self, node: ast.expr, cond: ast.expr) -> tuple[str, str]:
+        """("l" or "r", the column as that DataFrame's SQL calls it)."""
+        column = _column_ref(self.r, node) if not _is_str(node) else None
+        if column is None:
+            raise Unsupported(f"line {cond.lineno}: join on {self.r.snippet(cond)}: compare columns, such as "
+                              "orders['CustomerID'] == customers['CustomerID']")
+        var, name = column
+        if var is not None:
+            if var in self.left_vars and var in self.right_vars:
+                raise Unsupported(f"line {cond.lineno}: {var} is on both sides of the join, so pbt can't tell which "
+                                  f"{name} this is; assign one side to a variable of its own")
+            return ("r", name) if var in self.right_vars else ("l", name)
+        if self.mapping is not None:  # the right-hand side names its columns: F.col("__r_k") is one of them
+            for s, o in self.mapping:
+                if o == name:
+                    self.right_outs.add(o)
+                    return "r", s
+            return "l", name
+        left, right = self.r.columns(self.src), self.r.columns(self.right)
+        in_left, in_right = name in left.names, name in right.names
+        if in_left != in_right and (left.complete if in_right else right.complete):
+            return ("l", name) if in_left else ("r", name)
+        hint = "write left['{0}'] == right['{0}'], naming the DataFrames".format(name)
+        if in_left and in_right:
+            raise Unsupported(f"line {cond.lineno}: F.col({name!r}) is in both DataFrames; {hint}")
+        raise Unsupported(f"line {cond.lineno}: pbt can't tell which DataFrame F.col({name!r}) is from; {hint}")
+
+
+def _counts_rows(e: _Expr, node: ast.expr) -> bool:
+    """``"*"`` or a value that's never null (``F.lit(1)``): F.count of it counts every row."""
+    if _is_str(node) and node.value == "*":
+        return True
+    if isinstance(node, ast.Call) and e.function(node.func) == "lit" and len(node.args) == 1:
+        return isinstance(node.args[0], ast.Constant) and node.args[0].value is not None
+    return isinstance(node, ast.Constant) and node.value is not None and not isinstance(node.value, str)
 
 
 def _is_display(node: ast.expr) -> bool:

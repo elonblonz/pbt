@@ -234,7 +234,31 @@ the top unchecked item and follows your notes.
       *To decide (Lewis):* on a database table pbt can't see, `withColumn("Region", F.upper("City"))` is read as
       an add (Spark would replace an existing `Region`; the M then fails at refresh, loudly). A warning on each
       such step is possible but would fire on most Desktop "Added Custom" steps on a database table.
-- [ ] **PySpark `groupBy().agg()`, `join`, `orderBy`, `limit`, `distinct`.**
+- [x] **PySpark `groupBy().agg()`, `join`, `orderBy`, `limit`, `distinct`** (and `unionByName` / `union`).
+      Each becomes one Spark SQL CTE, as before, so it gets the SQL compiler's steps and checks. `groupBy(keys)`
+      (or `groupby`, or none: `df.agg(…)`) with `.agg(F.sum / avg / mean / min / max / count / countDistinct(…)
+      .alias(…))` or `.count()`; `F.count("*")` and `F.count(F.lit(1))` count rows. `join` on a key, a list of keys,
+      or `left["a"] == right["b"]` conditions joined with `&` (`F.col` too, when pbt can see which side has it),
+      with `how` inner / left / right / full / outer / left_anti in Spark's spellings; a `.drop` of the right-hand key
+      straight after is folded into the merge. The right-hand side may be a chain (its steps come first) or
+      `F.broadcast(…)`. `orderBy` / `sort` with names, `.asc()` / `.desc()`, `F.asc` / `F.desc` or `ascending=`;
+      `limit(n)`; `distinct()` / `dropDuplicates()`. The PySpark view's merges
+      (`join(right.select(F.col("k").alias("__r_k"), …), …).drop("__r_k")`) read back as one merge and expand,
+      with no extra steps, so for queries using these steps M → PySpark → M builds exactly what M → SQL → M builds
+      (tested on three shapes and the sample model's Sales query). Refused with a hint: aggregates without `.alias`,
+      `.agg({…})`, `.groupBy().sum(…)`, aggregates outside `.agg`, computed group keys, `asc_nulls_last` /
+      `desc_nulls_first`, `dropDuplicates(subset)`, semi and cross joins, non-equality join conditions, `F.col`
+      pbt can't place on one side, and right / full joins on a condition whose two keys share a name (Spark returns
+      both). The PySpark view no longer carries the SQL view's positional `UNION ALL` warning, which doesn't apply to
+      `unionByName`.
+      *To decide (Lewis):* a join step hand-written in PySpark is named after Desktop's expand step
+      (`orders.join(customers, …)` on its own line → *Expanded dbo_Customers*, an anti join → *Removed Columns*);
+      the merge before it is *Merged Queries*. Say if you'd rather have different defaults.
+      Note: `union` / `unionAll` (by position) are read as positional `UNION ALL`, which pbt only
+      accepts when it can't see a column-order mismatch; `unionByName` is the safe one.
+- [ ] **PySpark window functions:** `F.row_number()`, `F.last(…, ignorenulls=True)` / `F.first` over
+      `Window.orderBy(…)` / `.partitionBy(…)`, so the PySpark view of index columns, fill down / up and remove
+      duplicates after a sort reads back (today those files stop at that line). Same shapes the SQL view accepts.
 
 ## Fixed along the way
 
@@ -273,6 +297,11 @@ the top unchecked item and follows your notes.
       (the cast applied to `Discount` only). Now `-(…)`, `(…).cast(…)`, `(…).isNull()` and so on.
 - [x] The PySpark view wrote `spark.table('dbo.Order Lines')` and `spark.table('Sales Targets')`, which Spark
       can't read; names that aren't plain words now go in backticks.
+
+- [x] Hand-written SQL `ORDER BY Amount DESC NULLS FIRST` (or `ASC NULLS LAST`) silently lost the `NULLS` part,
+      so the M sorted the nulls to the other end. Now refused, as it already was inside `OVER (…)`.
+- Found, not fixed: the PySpark view writes a Power Query *right anti* merge as `.join(…, 'right_anti')`, which
+  Spark doesn't have (its anti join is left only). Rare in Desktop queries; one short fix when it matters.
 
 ## Desktop integration
 

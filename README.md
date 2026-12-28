@@ -1,6 +1,6 @@
 # pbt
 
-Edit Power Query as **Spark SQL** or **PySpark**, and compile it back to **M** inside your PBIP/TMDL project. (PySpark reads back filters, column selection, added, changed, renamed and removed columns so far; joins and grouping are next.)
+Edit Power Query as **Spark SQL** or **PySpark**, and compile it back to **M** inside your PBIP/TMDL project. (PySpark reads back filters, column selection, added, changed, renamed and removed columns, grouping, joins, sorts, `limit`, `distinct` and appends; window functions are next.)
 
 ```text
 existing M in .tmdl ──pbt import──▶ queries/*.sql ──you edit──▶ pbt build ──▶ M back in .tmdl
@@ -222,11 +222,14 @@ keep_gold = removed_other_columns.filter(F.col('Tier') == 'Gold')
 result = keep_gold
 ```
 
-- **What reads back:** `spark.table(...)` (or `spark.read.table`), `filter` / `where` (a Column or a SQL string), `select` (names, columns, `.alias(...)`), `withColumn`, `withColumns`, `withColumnRenamed` and `drop`. Expressions: `F.col`, `F.lit`, `df["col"]`, the usual operators (`&`, `|`, `~`, comparisons, arithmetic), `F.when(...).otherwise(...)`, `.isNull()`, `.isNotNull()`, `.isin(...)`, `.between(...)`, `.cast(...)` (type names or `pyspark.sql.types` classes), `.contains` / `.startswith` / `.endswith` / `.like`, `F.upper`, `F.lower`, `F.trim`, `F.length`, `F.abs`, `F.round`, `F.bround`, `F.substring`, `F.concat`, `F.concat_ws`, `F.coalesce`, `F.replace`, `F.year` / `F.month` / `F.dayofmonth`, `F.date_add`, `F.to_date(F.lit('2026-01-31'))`, and `F.expr("…")` with Spark SQL inside. `groupBy`, `join`, `orderBy`, `limit`, `distinct`, unions and windows are next on the backlog; until then pbt names the line it can't read. So does a file that keeps steps as raw M: edit its SQL view instead.
+- **What reads back:** `spark.table(...)` (or `spark.read.table`), `filter` / `where` (a Column or a SQL string), `select` (names, columns, `.alias(...)`), `withColumn`, `withColumns`, `withColumnRenamed`, `drop`, `groupBy(…).agg(…)` / `.count()` (and `df.agg(…)` for the whole table), `join`, `orderBy` / `sort`, `limit`, `distinct` / `dropDuplicates()`, and `unionByName` / `union`. Expressions: `F.col`, `F.lit`, `df["col"]`, the usual operators (`&`, `|`, `~`, comparisons, arithmetic), `F.when(...).otherwise(...)`, `.isNull()`, `.isNotNull()`, `.isin(...)`, `.between(...)`, `.cast(...)` (type names or `pyspark.sql.types` classes), `.contains` / `.startswith` / `.endswith` / `.like`, `F.upper`, `F.lower`, `F.trim`, `F.length`, `F.abs`, `F.round`, `F.bround`, `F.substring`, `F.concat`, `F.concat_ws`, `F.coalesce`, `F.replace`, `F.year` / `F.month` / `F.dayofmonth`, `F.date_add`, `F.to_date(F.lit('2026-01-31'))`, and `F.expr("…")` with Spark SQL inside. Window functions (`.over(Window…)`, which the PySpark view writes for index columns, fill down/up and remove duplicates after a sort) are next on the backlog; until then pbt names the line it can't read. So does a file that keeps steps as raw M: edit its SQL view instead.
 - **How:** each method call becomes one Spark SQL CTE, which goes through the same compiler as hand-written SQL. A DataFrame method and its SQL run the same way in Spark, so PySpark gets the same Power Query steps and the same checks (and some messages speak SQL).
 - **Step names:** a variable assigned once names its step: `filtered_rows` becomes *Filtered Rows*. Names a variable can't spell are kept in `# pbt:name variable = Step name` lines. Steps earlier in a chain, and a variable assigned again and again (`df = df.filter(...)`), get the names Power Query's UI would use (*Filtered Rows*, *Renamed Columns*…). The query returns `result`, or else the last DataFrame assigned.
 - **Tables:** `spark.table('dbo.Orders')` reads a table through the `# pbt:connection` line; a bare name, `spark.table('Customers')`, is another query in the model (in a lakehouse without schemas, a bare name is a table unless the model has a query by that name, or the line says `# Power Query query`). Names with spaces go in backticks: ``spark.table('`Sales Targets`')``. `display(df)` and `df.show()` lines are skipped, so notebook code can be pasted in.
 - **`withColumn`** replaces a column that's there and adds one that isn't. pbt knows a column is there when its value reads it, or the earlier steps or the model show it. On a database table pbt can't see, `withColumn("Region", …)` without reading `Region` is an add, which fails the refresh if the table already has a `Region`.
+- **Grouping:** `.agg(…)` takes `F.sum`, `F.avg` / `F.mean`, `F.min`, `F.max`, `F.count`, `F.countDistinct`, each named with `.alias(…)` (Spark would call it `sum(Sales)`), so `.agg({"Sales": "sum"})` and `.groupBy(…).sum(…)` are refused with the form to write. `F.count("*")` and `F.count(F.lit(1))` count rows (`Table.RowCount`); `.count()` after `groupBy` makes a column called `count`, as in Spark.
+- **Joins:** `orders.join(customers, "CustomerID", "left")` (or a list of keys) is a merge on those keys that keeps one `CustomerID`, as Spark does. A condition works too: `orders["CustomerID"] == customers["CustID"]`, several joined with `&`, and `F.col("Tier")` when pbt can see which DataFrame has `Tier`. A `.drop(customers["CustomerID"])` straight after the join is folded in. `how` can be inner, left, right, full / outer or left_anti; semi and cross joins have no Power Query merge and are refused. The right-hand side can be a chain (`customers.filter(…)`), which becomes steps of its own, and `F.broadcast(…)` is ignored. A right or full join on a condition whose two keys have the same name would return two columns of that name, so pbt asks you to rename one. The PySpark view writes merges as `join(right.select(F.col("k").alias("__r_k"), …), …).drop("__r_k")`, which reads back as one merge and expand, with no extra steps.
+- **Sorting:** `orderBy("a", F.col("b").desc())`, `F.desc("b")`, or `ascending=` (one flag or one per column). Power Query sorts nulls first going up and last going down, as Spark does by default, so `asc_nulls_last()` and `desc_nulls_first()` are refused. `dropDuplicates(["CustomerID"])` keeps any row of each group, so it's refused with a pointer to the SQL view's `QUALIFY ROW_NUMBER() … = 1`; `dropDuplicates()` on every column is fine.
 - `drop` and `withColumnRenamed` of a column that isn't there do nothing in Spark; in Power Query the step fails at refresh.
 
 ## What converts
@@ -254,6 +257,7 @@ Things pbt **flags** (with the reason) include fill down/up, index columns and r
 ### Semantics pbt handles for you
 
 - **Nulls:** M's `[x] = null` becomes SQL `x IS NULL`, and SQL `x = NULL` (never true) is rejected with an explanation.
+- **Sorting nulls:** `Table.Sort` puts nulls first going up and last going down, which is Spark's default too. An `ORDER BY` with `NULLS FIRST` / `NULLS LAST` the other way round (`Amount DESC NULLS FIRST`) is refused; before, pbt dropped it and the M sorted the nulls to the other end.
 - **Rounding:** M's `Number.Round` rounds half to even, so it becomes `BROUND`. SQL `ROUND` becomes `Number.Round(…, RoundingMode.AwayFromZero)`.
 - **Case-insensitive text matching** (`Comparer.OrdinalIgnoreCase`) becomes `LOWER()` on both sides.
 - **`Text.Middle` is 0-based and `SUBSTRING` is 1-based;** pbt adjusts the index.
@@ -373,5 +377,5 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
-- PySpark → M: `groupBy().agg()`, `join`, `orderBy`, `limit`, `distinct` (filters, `select`, `withColumn`, renames and `drop` read back already)
+- PySpark → M: window functions, so the PySpark view of index, fill and remove-duplicates steps reads back
 - External Tools button for Power BI Desktop

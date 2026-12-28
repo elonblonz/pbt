@@ -283,7 +283,9 @@ swapped = orders.withColumns({"a": F.col("b"), "b": F.col("a")})
 # --------------------------------------------------------------------- refused
 @pytest.mark.parametrize("body, reason", [
     ('x = spark.table("dbo.Orders").filter((F.col("a") > 1) and (F.col("b") < 2))', "write (a) & (b)"),
-    ('x = spark.table("dbo.Orders").groupBy("Region").agg(F.sum("Sales"))', "line 3: .groupBy(\"Region\") can't be read back"),
+    ('x = spark.table("dbo.Orders").sample(0.5)', "line 3: .sample(0.5) can't be read back"),
+    ('x = spark.table("dbo.Orders").groupBy("Region").agg(F.sum("Sales"))', "line 3: agg(F.sum(\"Sales\")): name the "
+                                                                             "aggregate with .alias('Name')"),
     ('x = spark.table("dbo.Orders").select("a", F.upper("b"))', ".alias('Name')"),
     ('x = spark.table("dbo.Orders").filter(F.col("a") == None)', "use .isNull()"),
     ('x = spark.table("dbo.Orders").filter(F.col("a") == limit)', "not Python variables"),

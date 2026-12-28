@@ -12,6 +12,7 @@ import keyword
 import re
 
 from .. import ir
+from ..m.to_ir import COMBINE_WARNING
 
 SPARK_TYPES = {
     "text": "string", "number": "double", "int": "bigint", "decimal": "decimal(19,4)",
@@ -225,9 +226,11 @@ def emit(q: ir.Query) -> str:
            "from pyspark.sql import functions as F", ""]
     for f in q.flags:
         out.append(f"# pbt:flag {' '.join(str(f).split())}")
-    for w in q.warnings:
+    # unionByName matches columns by name, as Table.Combine does: the SQL view's warning doesn't apply here.
+    warnings = [w for w in q.warnings if not w.endswith(COMBINE_WARNING)]
+    for w in warnings:
         out.append(f"# pbt:warning {' '.join(w.split())}")
-    if q.flags or q.warnings:
+    if q.flags or warnings:
         out.append("")
     if any(isinstance(s.op, (ir.AddIndex, ir.FillDown, ir.DistinctBy)) for s in q.steps):
         out[out.index("from pyspark.sql import functions as F")] = "from pyspark.sql import Window, functions as F"

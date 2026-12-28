@@ -167,11 +167,26 @@ def test_build_and_check_from_pyspark(project):
 
 def test_pyspark_that_cant_be_read_back_is_an_error_not_a_change(project):
     run("import", "Sample.SemanticModel", "--lang", "pyspark", "--out", "pyspark")
+    sales = project / "pyspark" / "Sales.py"
+    sales.write_text(sales.read_text().replace(".orderBy(F.col('Sales').desc())",
+                                               ".orderBy(F.col('Sales').desc()).sample(0.5)"))
     before = (project / "Sample.SemanticModel/definition/tables/Sales.tmdl").read_text()
     r = run("build", "Sample.SemanticModel", "--queries", "pyspark")
     assert r.exit_code == 1
-    assert ".join(" in r.output and "can't be read back" in r.output
+    assert ".sample(0.5)" in r.output and "can't be read back" in r.output
     assert (project / "Sample.SemanticModel/definition/tables/Sales.tmdl").read_text() == before
+
+
+def test_sample_sales_builds_back_from_its_pyspark_view(project):
+    run("import", "Sample.SemanticModel", "--lang", "pyspark", "--out", "pyspark")
+    assert ".join(" in (project / "pyspark" / "Sales.py").read_text()
+    run("build", "Sample.SemanticModel", "--queries", "pyspark")
+    tmdl = (project / "Sample.SemanticModel/definition/tables/Sales.tmdl").read_text()
+    assert "// pbt:generated from pyspark/Sales.py" in tmdl
+    assert ('#"Merged Queries" = Table.NestedJoin(Uppercased, {"CustomerID"}, Customers, {"CustomerID"}, '
+            '"Customers", JoinKind.LeftOuter)') in tmdl
+    assert 'Table.Group(#"Expanded Customers", {"Region", "Tier"}' in tmdl
+    assert '#"Sorted Rows" = Table.Sort(#"Changed Type", {{"Sales", Order.Descending}})' in tmdl
 
 
 def test_convert_lint_and_lineage_read_pyspark(project, tmp_path):
@@ -187,6 +202,6 @@ def test_convert_lint_and_lineage_read_pyspark(project, tmp_path):
     assert r.exit_code == 0 and "folds" in r.output, r.output
     r = run("lineage", str(tmp_path / "q.py"))
     assert r.exit_code == 0 and "Sales" in r.output and "Discount" in r.output, r.output
-    (tmp_path / "bad.py").write_text(code + "x = kept.groupBy('Region').count()\n")
+    (tmp_path / "bad.py").write_text(code + "x = kept.sample(0.5)\n")
     r = run("convert", str(tmp_path / "bad.py"))
     assert r.exit_code == 1 and "line 5" in r.output

@@ -423,6 +423,10 @@ class _Compiler:
             col = o.this
             if not isinstance(col, exp.Column):
                 raise Unsupported(f"ORDER BY {col.sql(dialect='databricks')}: only columns are supported")
+            nulls_first = o.args.get("nulls_first")
+            if nulls_first is not None and bool(nulls_first) == bool(o.args.get("desc")):
+                raise Unsupported(f"ORDER BY {o.sql(dialect='databricks')}: Power Query sorts nulls first going up "
+                                  "and last going down; leave out NULLS FIRST / NULLS LAST")
             keys.append((column_name(col), bool(o.args.get("desc"))))
         return keys
 
