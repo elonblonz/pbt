@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import re
 from collections import Counter
+from dataclasses import dataclass, replace
 
 import sqlglot
 from sqlglot import exp
@@ -34,7 +35,7 @@ from ..ir import Unsupported
 from ..sql.to_ir import sql_to_ir
 
 _QUERY = re.compile(r"^#\s*(pbt: query .*?)\s*$", re.M)
-_META = re.compile(r"^#\s*(pbt:(?:connection|view|lakehouse)\b.*?)\s*$", re.M)
+_META = re.compile(r"^#\s*(pbt:(?:connection|view|lakehouse|untyped-index)\b.*?)\s*$", re.M)
 _NAME = re.compile(r"^#\s*pbt:name\s+(?P<var>[A-Za-z_]\w*)\s*=\s*(?P<name>.+?)\s*$", re.M)
 _RAW = re.compile(r"^#\s*(?:pbt:raw-m\b|Source steps kept as Power Query M:)", re.M)
 _TYPE = re.compile(r"^\s*([A-Za-z_]+)\s*(\(\s*\d+\s*(?:,\s*\d+\s*)?\))?\s*$")
@@ -48,6 +49,15 @@ METHODS = ("filter", "where", "select", "withColumn", "withColumns", "withColumn
            "limit", *GROUP_BY, *SORT, *DISTINCT, *UNION)
 HINT = ("pbt reads filter/where, select, withColumn(s), withColumnRenamed, drop, groupBy().agg(), join, "
         "orderBy/sort, limit, distinct and unionByName so far")
+WINDOW_HINT = ("pbt reads F.row_number() (an index column, or keeping the first row of each group) and "
+               "F.last / F.first(…, ignorenulls=True) (fill down / up) over a window so far")
+
+# Window.rowsBetween bounds -> SQL.
+BOUNDS = {"unboundedPreceding": "UNBOUNDED PRECEDING", "unboundedFollowing": "UNBOUNDED FOLLOWING",
+          "currentRow": "CURRENT ROW"}
+# Window functions that fill: the function, the name of its ignore-nulls argument, and whether it fills up.
+FILLS = {"last": ("ignorenulls", False), "first": ("ignorenulls", True),
+         "last_value": ("ignoreNulls", False), "first_value": ("ignoreNulls", True)}
 
 # A join's ``how`` (Spark ignores case and underscores: left_outer = leftouter) -> SQL.
 JOIN_KINDS = {
@@ -99,6 +109,31 @@ def spark_column(text: str) -> str:
     return text
 
 
+@dataclass(frozen=True)
+class _Window:
+    """A ``Window`` spec as SQL: ``PARTITION BY … ORDER BY … ROWS BETWEEN …``."""
+
+    partition: tuple[str, ...] = ()
+    order: str | None = None
+    frame: str | None = None
+
+    @property
+    def sql(self) -> str:
+        parts = []
+        if self.partition:
+            parts.append(f"PARTITION BY {', '.join(self.partition)}")
+        if self.order:
+            parts.append(f"ORDER BY {self.order}")
+        if self.frame:
+            parts.append(self.frame)
+        return " ".join(parts)
+
+    @property
+    def reads(self) -> set[str]:
+        tree = sqlglot.parse_one(f"SELECT ROW_NUMBER() OVER ({self.sql}) FROM t", read="databricks")
+        return {c.name for c in tree.find_all(exp.Column)}
+
+
 class _Reader:
     def __init__(self, text: str, name: str | None, lookup: ColumnLookup | None):
         if _RAW.search(text):
@@ -121,6 +156,8 @@ class _Reader:
         self.bare_functions: dict[str, str] = {}  # from pyspark.sql.functions import col as c -> {"c": "col"}
         self.bare_types: dict[str, str] = {}
         self.spark = {"spark"}
+        self.window_classes = {"Window"}  # names that stand for pyspark.sql.Window
+        self.windows: dict[str, _Window] = {}  # window variable -> its spec
         self.frames: dict[str, str] = {}  # DataFrame variable -> what the SQL calls it
         self.ctes: list[tuple[str, str]] = []  # (step name, SQL)
         self.taken: set[str] = set()
@@ -175,13 +212,20 @@ class _Reader:
                 self.bare_functions[local] = a.name
             elif stmt.module == "pyspark.sql.types":
                 self.bare_types[local] = a.name
+            if stmt.module in ("pyspark.sql", "pyspark.sql.window") and a.name == "Window":
+                self.window_classes.add(local)
 
     def assign(self, var: str, value: ast.expr) -> None:
         if any(isinstance(n, ast.Name) and n.id == "SparkSession" for n in ast.walk(value)):
             self.spark.add(var)  # spark = SparkSession.builder.getOrCreate()
             return
+        if self.is_window(value):
+            self.windows[var] = self.window(value)  # w = Window.orderBy(...): used by .over(w) below
+            self.frames.pop(var, None)
+            return
         ref = self.chain(value, var)
         self.frames[var] = ref
+        self.windows.pop(var, None)
         self.last = ref
 
     def chain(self, value: ast.expr, var: str | None = None) -> str:
@@ -260,6 +304,101 @@ class _Reader:
             raise Unsupported(f"line {node.lineno}: {self.snippet(node)}: give the table name as one string")
         return node.args[0].value
 
+    # --------------------------------------------------------------- windows
+    def is_window(self, node: ast.expr) -> bool:
+        """``Window.orderBy(…)…``, or a chain on a window assigned above."""
+        while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            node = node.func.value
+        return isinstance(node, ast.Name) and (node.id in self.window_classes or node.id in self.windows)
+
+    def window(self, node: ast.expr) -> _Window:
+        """A window spec: ``Window.partitionBy(…).orderBy(…).rowsBetween(…)``, or a variable holding one."""
+        if isinstance(node, ast.Name) and node.id in self.windows:
+            return self.windows[node.id]
+        calls = []
+        root = node
+        while isinstance(root, ast.Call) and isinstance(root.func, ast.Attribute):
+            calls.append(root)
+            root = root.func.value
+        if not (isinstance(root, ast.Name) and (root.id in self.window_classes or root.id in self.windows)) \
+                or (not calls and root.id in self.window_classes):
+            raise Unsupported(f"line {node.lineno}: {self.snippet(node)}: expected a window, such as "
+                              "Window.orderBy('LineNo'), or a variable holding one")
+        spec = self.windows.get(root.id, _Window())
+        for call in reversed(calls):
+            method = call.func.attr
+            if method == "partitionBy":
+                if call.keywords or not call.args:
+                    raise Unsupported(f"line {call.lineno}: .partitionBy() takes the columns to group by")
+                spec = replace(spec, partition=tuple(self.window_column(a, call) for a in _flatten(call.args)))
+            elif method == "orderBy":
+                if call.keywords:
+                    raise Unsupported(f"line {call.lineno}: Window.orderBy() takes the columns; use .desc() "
+                                      "for descending")
+                spec = replace(spec, order=self.sort_keys(call))
+            elif method in ("rowsBetween", "rangeBetween"):
+                if len(call.args) != 2 or call.keywords:
+                    raise Unsupported(f"line {call.lineno}: .{method}() takes a start and an end")
+                start, end = (self.bound(a, call) for a in call.args)
+                kind = "ROWS" if method == "rowsBetween" else "RANGE"
+                spec = replace(spec, frame=f"{kind} BETWEEN {start} AND {end}")
+            else:
+                raise Unsupported(f"line {call.lineno}: Window .{method}() can't be read back into Power Query; "
+                                  "pbt reads partitionBy, orderBy and rowsBetween")
+        return spec
+
+    def window_column(self, node: ast.expr, call: ast.Call) -> str:
+        if _is_str(node):
+            return ident(self.at(call, spark_column, node.value))
+        e = _Expr(self)
+        if e.is_column(node):
+            return self.expr(node, call, e)
+        raise Unsupported(f"line {node.lineno}: partitionBy({self.snippet(node)}): partition by columns; add a "
+                          "computed one with .withColumn(…) first")
+
+    def bound(self, node: ast.expr, call: ast.Call) -> str:
+        """``Window.unboundedPreceding``, ``Window.currentRow`` (or 0), ``-2``, … as SQL."""
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                and node.value.id in self.window_classes and node.attr in BOUNDS:
+            return BOUNDS[node.attr]
+        try:
+            n = _Expr(self).integer(node, self.snippet(node))
+        except Unsupported:
+            n = None
+        if n is None or abs(n) > 2 ** 31:
+            raise Unsupported(f"line {call.lineno}: .{call.func.attr}({self.args(call)}): write the bounds as "
+                              "Window.unboundedPreceding, Window.currentRow or Window.unboundedFollowing")
+        return "CURRENT ROW" if n == 0 else f"{-n} PRECEDING" if n < 0 else f"{n} FOLLOWING"
+
+    def keep_first(self, calls: list[ast.Call], src: str) -> str | None:
+        """The window of ``.withColumn(rn, F.row_number().over(w)).where(F.col(rn) == 1).drop(rn)``, else None.
+
+        That keeps the first row of each of ``w``'s groups, in its order: QUALIFY … = 1 in SQL,
+        a sort and Remove Duplicates in Power Query. ``w`` must have partitionBy; the SQL checks the rest.
+        """
+        if len(calls) != 3 or calls[0].func.attr != "withColumn" \
+                or calls[1].func.attr not in ("filter", "where") or calls[2].func.attr != "drop":
+            return None
+        add, cond, drop = calls
+        if len(add.args) != 2 or add.keywords or not _is_str(add.args[0]):
+            return None
+        name, value = add.args[0].value, add.args[1]
+        e = _Expr(self)
+        if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "over"
+                and e.function(value.func) is None and len(value.args) == 1 and not value.keywords
+                and isinstance(value.func.value, ast.Call) and e.function(value.func.value.func) == "row_number"):
+            return None
+        if len(drop.args) != 1 or drop.keywords or len(cond.args) != 1 or cond.keywords:
+            return None
+        try:
+            if self.literal_name(drop.args[0], drop) != name or not _is_first_row(self, cond.args[0], name):
+                return None
+            if not self.window(value.args[0]).partition or name in self.columns(src).names:
+                return None
+            return self.expr(value, add)
+        except Unsupported:
+            return None  # reported when the calls are read one by one
+
     # ----------------------------------------------------------------- steps
     def run_end(self, calls: list[ast.Call], i: int, src: str) -> int:
         """Where the step that starts at ``calls[i]`` ends: Power Query writes some chains as one step.
@@ -270,6 +409,8 @@ class _Reader:
         """
         method = calls[i].func.attr
         j = i + 1
+        if self.keep_first(calls[i:i + 3], src) is not None:
+            return i + 3  # number the rows, keep row 1, drop the number: as pbt's PySpark view writes Remove Duplicates
         if method in GROUP_BY:
             return min(i + 2, len(calls))  # groupBy(...) returns grouped data; the next call aggregates it
         if method in UNION:  # a.unionByName(b).unionByName(c): one Appended Query step, as Desktop writes it
@@ -314,6 +455,8 @@ class _Reader:
         if call.func.attr != "withColumn" or len(call.args) != 2 or call.keywords or not _is_str(call.args[0]):
             return None
         name, value = call.args[0].value, call.args[1]
+        if any(isinstance(n, ast.Attribute) and n.attr == "over" for n in ast.walk(value)):
+            return None  # a window: index or fill steps, never a change in place
         try:
             e = _Expr(self)
             e.sql(value)
@@ -335,6 +478,9 @@ class _Reader:
         if method not in METHODS:
             raise Unsupported(f"line {call.lineno}: .{method}({self.args(call)}) can't be read back into Power "
                               f"Query yet; {HINT}")
+        if len(calls) == 3 and method == "withColumn" and calls[1].func.attr in ("filter", "where"):
+            window = self.keep_first(calls, src)
+            return "Removed Duplicates", f"SELECT * FROM {src} QUALIFY {window} = 1"
         if method in ("filter", "where"):
             arg = self.one_arg(call)
             cond = f"({arg.value})" if _is_str(arg) else self.expr(arg, call)
@@ -381,8 +527,9 @@ class _Reader:
             if subset and not (len(subset) == 1 and isinstance(subset[0], ast.Constant) and subset[0].value is None):
                 raise Unsupported(
                     f"line {call.lineno}: .{method}({self.args(call)}) keeps any one row of each group, which "
-                    "Power Query can't promise to match; to say which row, sort and keep the first in SQL "
-                    "(QUALIFY ROW_NUMBER() OVER (PARTITION BY … ORDER BY …) = 1 in the query's SQL view)")
+                    "Power Query can't promise to match; to say which row, number the rows of each group in order "
+                    "and keep row 1: .withColumn('rn', F.row_number().over(Window.partitionBy(…).orderBy(…)))"
+                    ".where(F.col('rn') == 1).drop('rn')")
             return "Removed Duplicates", f"SELECT DISTINCT * FROM {src}"
         if method in UNION:
             parts = [src]
@@ -397,6 +544,7 @@ class _Reader:
             return self.join(calls, src)
         # withColumn / withColumns: add a column, or replace one that's already there.
         items: list[tuple[str, str, set[str]]] = []
+        windows: list[str | None] = []  # what each value is: "index", "down", "up", or None (no window)
         for c in calls:
             if c.func.attr == "withColumns":
                 if len(c.args) != 1 or c.keywords or not isinstance(c.args[0], ast.Dict):
@@ -411,7 +559,13 @@ class _Reader:
                     raise Unsupported(f"line {c.lineno}: write out the columns of .withColumns() one by one")
                 e = _Expr(self)
                 text = self.expr(value, c, e)
+                if e.grouped_row_number:
+                    raise Unsupported(
+                        f"line {c.lineno}: {self.snippet(value)}: numbering rows within groups (partitionBy) reads "
+                        "back only to keep the first row of each group: .withColumn('rn', F.row_number().over(w))"
+                        ".where(F.col('rn') == 1).drop('rn'), which becomes Remove Duplicates")
                 items.append((self.literal_name(key, c), text, e.reads))
+                windows.append(e.window_kinds[0] if len(e.window_kinds) == 1 else None)
         # A column that's there gets replaced in place: one pbt can see, or one a value reads.
         known = self.columns(src)
         read = set().union(*(reads for _, _, reads in items))
@@ -419,6 +573,8 @@ class _Reader:
         kind = self.in_place(calls[0]) if len(items) == len(calls) else None
         default = {"cast": "Changed Type", "transform": "Transformed Columns"}.get(kind) or \
             ("Transformed Columns" if replaced and len(replaced) == len(items) else "Added Custom")
+        if len(set(windows)) == 1 and windows[0] is not None:  # as Power Query's UI names these steps
+            default = {"index": "Added Index", "down": "Filled Down", "up": "Filled Up"}[windows[0]]
         values = ", ".join(f"{text} AS {ident(n)}" for n, text, _ in items)
         if replaced:
             return default, f"SELECT * EXCEPT ({', '.join(ident(n) for n in replaced)}), {values} FROM {src}"
@@ -783,6 +939,8 @@ class _Expr:
         self.r = reader
         self.reads: set[str] = set()
         self.aggregates = False  # inside .agg(...), where F.sum and the like are allowed
+        self.window_kinds: list[str] = []  # each window function read: "index", "down" or "up"
+        self.grouped_row_number = False  # F.row_number() over a window with partitionBy
 
     def function(self, func: ast.expr) -> str | None:
         """``F.upper`` or ``upper`` (imported from pyspark.sql.functions) -> "upper"."""
@@ -1036,9 +1194,50 @@ class _Expr:
             return f"(({value} >= {self._sql(args[0], 'literal')}) AND ({value} <= {self._sql(args[1], 'literal')}))"
         if name in ("alias", "name"):
             raise Unsupported(f"{snippet}: .{name}() only names a column in select(...)")
-        if name in ("asc", "desc", "over"):
-            raise Unsupported(f"{snippet}: sorting and window functions can't be read back yet")
+        if name == "over":
+            return self.over(receiver, node)
+        if name in ("asc", "desc"):
+            raise Unsupported(f"{snippet}: .{name}() only says how to sort, in orderBy(...)")
         raise Unsupported(f"{snippet}: .{name}() has no Power Query translation yet")
+
+    def over(self, func: ast.expr, node: ast.Call) -> str:
+        """``F.row_number().over(w)`` and ``F.last(c, ignorenulls=True).over(w)`` (or ``F.first``) as SQL."""
+        snippet = self.r.snippet(node)
+        name = self.function(func.func) if isinstance(func, ast.Call) else None
+        if name not in ("row_number", *FILLS):
+            raise Unsupported(f"{snippet}: {WINDOW_HINT}")
+        if len(node.args) != 1 or node.keywords:
+            raise Unsupported(f"{snippet}: .over() takes a window")
+        spec = self.r.window(node.args[0])
+        self.reads |= spec.reads
+        if name == "row_number":
+            if func.args or func.keywords:
+                raise Unsupported(f"{snippet}: F.row_number() takes no arguments")
+            if spec.frame:
+                raise Unsupported(f"{snippet}: F.row_number() doesn't take a window frame; leave out "
+                                  ".rowsBetween(…)")
+            self.window_kinds.append("index")
+            self.grouped_row_number |= bool(spec.partition)
+            return f"ROW_NUMBER() OVER ({spec.sql})"
+        flag_name, up = FILLS[name]
+        args, kw = func.args, {k.arg: k.value for k in func.keywords}
+        if not 1 <= len(args) <= 2 or set(kw) - {flag_name} or len(args) + len(kw) > 2:
+            raise Unsupported(f"{snippet}: F.{name}() takes a column and {flag_name}=True")
+        flag = args[1] if len(args) == 2 else kw.get(flag_name)
+        if isinstance(flag, ast.Call) and self.function(flag.func) == "lit" and len(flag.args) == 1:
+            flag = flag.args[0]
+        column = self._sql(args[0], "column")
+        what = "fill up" if up else "fill down"
+        if not (isinstance(flag, ast.Constant) and flag.value is True):
+            raise Unsupported(f"{snippet}: without {flag_name}=True this takes nulls too, so it's the column "
+                              f"unchanged (or a null); to {what}, write F.{name}(…, {flag_name}=True)")
+        if spec.frame is None:
+            bounds = "Window.currentRow, Window.unboundedFollowing" if up else \
+                "Window.unboundedPreceding, Window.currentRow"
+            raise Unsupported(f"{snippet}: to {what}, add .rowsBetween({bounds}) to the window; without it, rows "
+                              "that tie on the orderBy columns see each other's values")
+        self.window_kinds.append("up" if up else "down")
+        return f"{'FIRST_VALUE' if up else 'LAST_VALUE'}({column}) IGNORE NULLS OVER ({spec.sql})"
 
     def cast_type(self, node: ast.expr) -> str:
         if _is_str(node):
@@ -1137,6 +1336,33 @@ def _counts_rows(e: _Expr, node: ast.expr) -> bool:
     if isinstance(node, ast.Call) and e.function(node.func) == "lit" and len(node.args) == 1:
         return isinstance(node.args[0], ast.Constant) and node.args[0].value is not None
     return isinstance(node, ast.Constant) and node.value is not None and not isinstance(node.value, str)
+
+
+def _is_first_row(reader: _Reader, node: ast.expr, name: str) -> bool:
+    """``F.col(name) == 1`` (or ``<= 1``, ``1 == …``, or the SQL string ``"name = 1"``): row 1 of each group."""
+    if _is_str(node):
+        try:
+            cond = sqlglot.parse_one(node.value, read="databricks")
+        except sqlglot.errors.ParseError:
+            return False
+        while isinstance(cond, exp.Paren):
+            cond = cond.this
+        one = lambda x: isinstance(x, exp.Literal) and x.is_number and x.this == "1"  # noqa: E731
+        col = lambda x: isinstance(x, exp.Column) and not x.table and x.name == name  # noqa: E731
+        return (isinstance(cond, (exp.EQ, exp.LTE)) and col(cond.this) and one(cond.expression)) or \
+            (isinstance(cond, (exp.EQ, exp.GTE)) and one(cond.this) and col(cond.expression))
+    if not (isinstance(node, ast.Compare) and len(node.ops) == 1):
+        return False
+    left, op, right = node.left, type(node.ops[0]), node.comparators[0]
+
+    def one(x: ast.expr) -> bool:
+        return isinstance(x, ast.Constant) and type(x.value) is int and x.value == 1
+
+    def col(x: ast.expr) -> bool:
+        ref = _column_ref(reader, x) if not _is_str(x) else None
+        return ref is not None and ref[1] == name
+
+    return (op in (ast.Eq, ast.LtE) and col(left) and one(right)) or (op in (ast.Eq, ast.GtE) and one(left) and col(right))
 
 
 def _is_display(node: ast.expr) -> bool:

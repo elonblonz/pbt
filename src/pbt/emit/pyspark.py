@@ -205,6 +205,8 @@ def header(q: ir.Query, names: dict[str, str]) -> list[str]:
         if isinstance(s.op, ir.SourceTable) and s.op.kind == "View" and s.op.dotted not in views:
             views.append(s.op.dotted)
     out += [f"# pbt:view {v}" for v in views]
+    # F.row_number() builds Int64.Type, as Desktop does now; older Desktop left the index untyped.
+    out += [f"# pbt:untyped-index {s.name}" for s in q.steps if isinstance(s.op, ir.AddIndex) and s.op.type is None]
     for s in q.steps:
         if not isinstance(s.op, ir.SOURCE_OPS) and step_name(names[s.name]) != s.name:
             out.append(f"# pbt:name {names[s.name]} = {s.name}")

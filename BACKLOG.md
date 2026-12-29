@@ -256,9 +256,21 @@ the top unchecked item and follows your notes.
       the merge before it is *Merged Queries*. Say if you'd rather have different defaults.
       Note: `union` / `unionAll` (by position) are read as positional `UNION ALL`, which pbt only
       accepts when it can't see a column-order mismatch; `unionByName` is the safe one.
-- [ ] **PySpark window functions:** `F.row_number()`, `F.last(…, ignorenulls=True)` / `F.first` over
-      `Window.orderBy(…)` / `.partitionBy(…)`, so the PySpark view of index columns, fill down / up and remove
-      duplicates after a sort reads back (today those files stop at that line). Same shapes the SQL view accepts.
+- [x] **PySpark window functions:** `F.row_number()`, `F.last(…, ignorenulls=True)` / `F.first` (also `F.last_value` /
+      `F.first_value(…, ignoreNulls=True)`) over `Window.orderBy(…)` / `.partitionBy(…)` / `.rowsBetween(…)`, inline or
+      as a variable (`w = Window…`, also built up from another window). Each becomes the SQL window the SQL view uses,
+      so it gets the same steps and checks. `.withColumn(rn, F.row_number().over(w)).where(F.col(rn) == 1).drop(rn)`
+      (also `<= 1`, `1 == …` and `"rn = 1"`) is one *Removed Duplicates* step (`QUALIFY … = 1`). Hand-written steps get
+      Desktop's names (*Added Index*, *Filled Down*, *Filled Up*, *Removed Duplicates*). The PySpark view now writes
+      `# pbt:untyped-index <step>` as the SQL view does. For index columns (five start/increment/type shapes), fills
+      (down + up, after an index, after a buffer) and remove duplicates (plain, buffered, after a fill),
+      M → PySpark → M builds exactly what M → SQL → M builds, and the view is a fixpoint. Refused with a PySpark-worded
+      fix: no `ignorenulls=True`, a fill window without `rowsBetween`, `row_number` over `partitionBy` outside the
+      keep-row-1 pattern (including split over two variables), `F.rank()` and other window or aggregate functions
+      over a window, a frame on `row_number`, and bounds other than `Window.*` or small whole numbers.
+      *To decide (Lewis):* the keep-row-1 pattern is only recognised when the three calls are in one chain. Writing the
+      numbering into a variable and filtering it on the next line is refused (the numbered step on its own has no Power
+      Query equivalent). Accepting that would mean looking ahead across assignments; say if your notebooks do it.
 
 ## Fixed along the way
 
