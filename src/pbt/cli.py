@@ -7,7 +7,7 @@ from pathlib import Path
 
 import typer
 
-from . import __version__, ir
+from . import __version__, desktop, ir
 from .lint import QueryLint
 from .lineage import format_lineage
 from .project import build_model, check_model, compile_query, convert_m, import_model, lineage_path, lint_path
@@ -69,13 +69,24 @@ def import_(
     out: Path = typer.Option(Path("queries"), "--out", help="Where to write the query files."),
     lang: str = typer.Option("sql", "--lang", help="sql | pyspark"),
     force: bool = typer.Option(False, "--force", help="Overwrite existing query files."),
+    update: bool = typer.Option(False, "--update", help="Replace an existing file only when the M was changed "
+                                                        "since pbt last built it and the file wasn't."),
 ) -> None:
     """Convert every Power Query in a model into editable SQL (or PySpark) files."""
-    results = import_model(model, out, lang, force)
+    if lang not in ("sql", "pyspark"):
+        raise typer.BadParameter("--lang must be sql or pyspark")
+    results = import_model(model, out, lang, force, update)
     _report(results)
-    counts = {s: sum(r.status == s for r in results) for s in ("full", "partial", "failed")}
-    typer.echo(f"\n{counts['full']} converted, {counts['partial']} partly converted (rest kept as M), "
-               f"{counts['failed']} not converted. Files in {out}/")
+    _import_summary(results, out)
+
+
+def _import_summary(results, out: Path) -> None:
+    counts = {s: sum(r.status == s for r in results) for s in ("full", "partial", "failed", "ok")}
+    line = (f"\n{counts['full']} converted, {counts['partial']} partly converted (rest kept as M), "
+            f"{counts['failed']} not converted")
+    if counts["ok"]:
+        line += f", {counts['ok']} unchanged"
+    typer.echo(f"{line}. Files in {out}/")
 
 
 @app.command()
@@ -159,6 +170,126 @@ def lineage(
     else:
         for line in format_lineage(results, ICONS):
             typer.echo(line)
+
+
+desktop_app = typer.Typer(help="Power BI Desktop's External Tools button.", no_args_is_help=True)
+app.add_typer(desktop_app, name="desktop")
+
+
+def _interactive() -> bool:
+    """A console someone can type into (Desktop starts the button in a console window)."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _ask_for_project(found: desktop.OpenFile) -> Path | None:
+    if found.choices:
+        typer.echo("Several Power BI Desktop windows are open:")
+        for i, path in enumerate(found.choices, 1):
+            typer.echo(f"  {i}. {path}")
+        answer = typer.prompt("Which one? (number)", default="", show_default=False).strip()
+        if answer.isdigit() and 1 <= int(answer) <= len(found.choices):
+            return found.choices[int(answer) - 1]
+        return None
+    typer.echo("pbt couldn't tell which file Power BI Desktop has open.")
+    answer = typer.prompt("Path of the .pbip file or project folder (you can drag it here)",
+                          default="", show_default=False)
+    answer = answer.strip().strip('"').strip("'")
+    return Path(answer) if answer else None
+
+
+@desktop_app.command("run")
+def desktop_run(
+    server: str = typer.Option(None, "--server", help="Desktop's %server% (localhost:port)."),
+    database: str = typer.Option(None, "--database", help="Desktop's %database% (not needed by pbt)."),
+    project: Path = typer.Option(None, "--project", help="The .pbip file or project folder; skips asking Desktop."),
+    out: Path = typer.Option(None, "--out", help="Where to write the query files (default: a queries folder "
+                                                 "next to the .pbip)."),
+    lang: str = typer.Option("sql", "--lang", help="sql | pyspark"),
+    force: bool = typer.Option(False, "--force", help="Overwrite existing query files, even unbuilt edits."),
+    pause: bool = typer.Option(True, "--pause/--no-pause", help="Wait for Enter before closing the window."),
+) -> None:
+    """What the External Tools button runs: import the queries of the model open in Desktop."""
+    code = 0
+    try:
+        code = _desktop_import(server, project, out, lang, force)
+    except desktop.DesktopError as exc:
+        typer.echo(f"✘ {exc}", err=True)
+        code = 1
+    finally:
+        if pause and _interactive():
+            typer.prompt("\nPress Enter to close", default="", show_default=False, prompt_suffix="")
+    if code:
+        raise typer.Exit(code)
+
+
+def _desktop_import(server: str | None, project: Path | None, out: Path | None, lang: str, force: bool) -> int:
+    if lang not in ("sql", "pyspark"):
+        raise desktop.DesktopError("--lang must be sql or pyspark")
+    unsaved = None
+    if project is None:
+        found = desktop.find_open_file(server)
+        for note in found.notes:
+            typer.echo(f"· {note}")
+        project, unsaved = found.path, found.unsaved
+        if project is not None:
+            typer.echo(f"Power BI Desktop has {project} open ({found.how}).")
+        elif _interactive():
+            project = _ask_for_project(found)
+        if project is None:
+            raise desktop.DesktopError("no project to import. Run pbt desktop run --project <file.pbip>, "
+                                       "or pbt import <folder>")
+    model = desktop.model_for_file(project)
+    if unsaved:
+        typer.echo("! Desktop has unsaved changes. pbt reads the saved files, so those changes won't be in the "
+                   "queries it writes.")
+        if _interactive() and not typer.confirm("Import the saved version anyway?", default=False):
+            typer.echo("Nothing written. Save in Desktop (Ctrl+S), then press the button again.")
+            return 0
+    out = out or model.parent / "queries"
+    typer.echo(f"Importing {model.name} into {out}\n")
+    try:
+        results = import_model(model, out, lang, force, update=not force)
+    except FileNotFoundError as exc:
+        raise desktop.DesktopError(str(exc)) from exc
+    _report(results)
+    _import_summary(results, out)
+    return 0
+
+
+@desktop_app.command("install")
+def desktop_install(
+    folder: Path = typer.Option(None, "--dir", help="Where to write pbt.pbitool.json (default: Desktop's "
+                                                    "External Tools folder)."),
+    lang: str = typer.Option("sql", "--lang", help="sql | pyspark: what the button writes."),
+    name: str = typer.Option("pbt", "--name", help="The button's caption in Desktop."),
+    print_only: bool = typer.Option(False, "--print", help="Print the file instead of writing it."),
+) -> None:
+    """Add a pbt button to Power BI Desktop's External Tools ribbon."""
+    import json
+    if lang not in ("sql", "pyspark"):
+        raise typer.BadParameter("--lang must be sql or pyspark")
+    text = json.dumps(desktop.tool_definition(sys.executable, lang, name), indent=2) + "\n"
+    if print_only:
+        typer.echo(text, nl=False)
+        return
+    folder = folder or desktop.default_tools_dir()
+    if folder is None:
+        typer.echo("✘ no Common Files folder here (not Windows?). Use --dir or --print.", err=True)
+        raise typer.Exit(1)
+    target = folder / desktop.TOOL_FILE
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    except PermissionError:
+        local = Path(desktop.TOOL_FILE)
+        local.write_text(text, encoding="utf-8")
+        typer.echo(f"✘ writing to {folder} needs administrator rights. pbt saved {local.resolve()} instead; "
+                   f"from an administrator prompt, run:\n    copy \"{local.resolve()}\" \"{folder}\"", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"✔ wrote {target}\nRestart Power BI Desktop: the {name} button is under External Tools.")
 
 
 @app.command()

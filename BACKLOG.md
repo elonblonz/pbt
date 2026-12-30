@@ -317,5 +317,39 @@ the top unchecked item and follows your notes.
 
 ## Desktop integration
 
-- [ ] **External Tools button** (`.pbitool.json`) that runs `pbt import` on the
-      open model.
+- [x] **External Tools button** (`.pbitool.json`) that runs `pbt import` on the open model.
+      `pbt desktop install` writes `pbt.pbitool.json` (runs `python -m pbt desktop run --server "%server%"
+      --database "%database%"` with the Python pbt is installed in, plus an icon) into Desktop's External Tools
+      folder; without admin rights it saves a copy and prints the `copy` command. `--lang pyspark`, `--name`,
+      `--dir`, `--print`. Desktop only passes the port of its Analysis Services instance, so `pbt desktop run`
+      finds the open file: the `PBIDesktop.exe` that started the `msmdsrv.exe` listening on that port (from
+      `Get-NetTCPConnection`, or the workspace's `msmdsrv.port.txt`), then the **Desktop Bridge**
+      (`application.state.get/v1` over the pipe `pbi-desktop-bridge-<pid>`: `currentFilePath`,
+      `hasUnsavedChanges`), then that process's command line, then asks in the console (a numbered list when
+      several windows are open). The `.pbip` leads to the model through the report's `definition.pbir`
+      (`byPath`). Refused with what to do: `.pbix` / `.pbit`, a report connected to a published model,
+      a model saved as `model.bim`. Unsaved changes: asks before importing the saved version. Queries go to
+      `queries/` next to the `.pbip`, whatever folder Desktop starts the tool in.
+      New **`pbt import --update`** (what the button uses), so pressing it again is safe: a file is replaced
+      only when it is still as pbt last wrote it (hashes in `queries/.pbt-imported.json`), or it is what pbt
+      last built and only the model's query changed since; files equal to the model are "unchanged"; every
+      other file is left alone with the reason (unbuilt edits; both changed, and what `build` / `--force`
+      would overwrite; built by an older pbt). Plain `pbt import` still never touches existing files.
+      `--lang` other than `sql` / `pyspark` is now refused (it silently wrote PySpark before).
+      *To check (Lewis):* none of the Windows side could be run here (no Windows, no Desktop). Tested with
+      fakes: the bridge's framing (`Content-Length` header + JSON-RPC body, from Microsoft's Desktop Bridge
+      page), the PowerShell output, process trees and pipe names. Worth one real press on a `.pbip`: if the
+      console says "Desktop Bridge" it found the file the intended way; "Desktop's command line" or a prompt
+      means the bridge part needs a look (the `·` lines say why).
+      *To check (Lewis):* Microsoft's page says to put the file in `Program Files (x86)\Common Files\…` on 64-bit
+      Windows; pbt uses `%CommonProgramFiles(x86)%`. If the button doesn't appear (Store version of Desktop?),
+      try `--dir "%CommonProgramFiles%\Microsoft Shared\Power BI Desktop\External Tools"`.
+      *To decide (Lewis):* `queries/.pbt-imported.json` is a new file next to the queries. It only holds a hash
+      per file and is worth committing (so a teammate's button press knows the files too). Say if you'd rather
+      it lived elsewhere or was gitignored.
+- [ ] **Build button:** a second External Tools entry that runs `pbt build` on the open project, then asks
+      Desktop to reload it from disk (Desktop Bridge `file.reload/v1` with `reloadModelDefinition: true`).
+      Must refuse when Desktop has unsaved changes (a reload would drop them, a later save would overwrite the
+      build), and show `pbt check`'s view first. Needs a real Desktop to check that a reload picks up TMDL edits.
+- [ ] **`pbt desktop run --lint` / `--lineage`:** the same button flow for `pbt lint` (folding report in the
+      console) and `pbt lineage --json` written next to the `.pbip`. Small once the build button exists.

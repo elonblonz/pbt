@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,11 +71,25 @@ def compile_query(path: Path, text: str, name: str | None = None,
     return compile_sql(text, name, lookup)
 
 
-def import_model(model: Path, out_dir: Path, lang: str = "sql", force: bool = False) -> list[Result]:
+IMPORT_STATE = ".pbt-imported.json"
+UPDATED = "updated: the query in the model changed since pbt last wrote or built this file"
+
+
+def import_model(model: Path, out_dir: Path, lang: str = "sql", force: bool = False,
+                 update: bool = False) -> list[Result]:
+    """Write each query of the model as a .sql (or PySpark .py) file.
+
+    An existing file is left alone unless ``force``. With ``update``, it is replaced only when that can't
+    lose work: the file is as pbt last wrote it (``.pbt-imported.json`` in the folder keeps a hash of each
+    file pbt writes), or it is what pbt last built into the model and the M was changed since (in Desktop).
+    Files that already match the model are reported as unchanged.
+    """
     blocks = model_blocks(model)
     out_dir.mkdir(parents=True, exist_ok=True)
     ext = ".sql" if lang == "sql" else ".py"
     lookup = ModelColumns(model)
+    written = _read_import_state(out_dir)
+    before = dict(written)
     results = []
     for b in blocks:
         name = query_name(b, blocks)
@@ -83,12 +98,65 @@ def import_model(model: Path, out_dir: Path, lang: str = "sql", force: bool = Fa
             continue
         code, q = convert_m(b.text, name, lang, lookup)
         target = out_dir / (safe_filename(name) + ext)
+        note = []
         if target.exists() and not force:
-            results.append(Result(name, "skipped", [f"{target} already exists (use --force to overwrite)"]))
-            continue
+            if not update:
+                results.append(Result(name, "skipped", [f"{target} already exists (use --force to overwrite)"]))
+                continue
+            keep, note = _keep_existing(name, b, target, code, written.get(target.name))
+            if keep is not None:
+                if keep.status == "ok" and keep.detail == ["unchanged"]:
+                    written[target.name] = source_hash(code)
+                results.append(keep)
+                continue
         target.write_text(code, encoding="utf-8")
-        results.append(Result(name, q.status, [str(f) for f in q.flags] + [f"warning: {w}" for w in q.warnings]))
+        written[target.name] = source_hash(code)
+        results.append(Result(name, q.status,
+                              note + [str(f) for f in q.flags] + [f"warning: {w}" for w in q.warnings]))
+    if written != before:
+        (out_dir / IMPORT_STATE).write_text(json.dumps(dict(sorted(written.items())), indent=2) + "\n",
+                                            encoding="utf-8")
     return results
+
+
+def _read_import_state(out_dir: Path) -> dict[str, str]:
+    try:
+        data = json.loads((out_dir / IMPORT_STATE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(data, dict) \
+        else {}
+
+
+def _keep_existing(name: str, block: MBlock, target: Path, code: str,
+                   last_written: str | None) -> tuple[Result | None, list[str]]:
+    """For ``import --update``: why an existing query file stays as it is (or None to replace it, with a note)."""
+    text = target.read_text(encoding="utf-8")
+    if _normalise(text) == _normalise(code):
+        return Result(name, "ok", ["unchanged"]), []
+    file_hash = source_hash(text)
+    if last_written == file_hash:
+        return None, [UPDATED]
+    first = block.text.splitlines()[0] if block.text else ""
+    mt = GENERATED.match(first)
+    if mt is None or Path(mt.group("file")).suffix.lower() != target.suffix.lower():
+        return Result(name, "skipped", [f"{target} was edited, and pbt can't tell whether the model's query "
+                                        "changed too. To keep the file: pbt build. To take the model's query "
+                                        "instead: pbt import --force"]), []
+    m_changed = mt.group("m") != _m_hash(strip_generated_header(block.text))
+    if file_hash != mt.group("hash"):
+        if mt.group("m") and m_changed:
+            return Result(name, "skipped", [f"both {target} and the model's query changed since the last pbt "
+                                            "build; pbt left the file alone. pbt build would overwrite the "
+                                            "model's change, pbt import --force the file's"]), []
+        return Result(name, "skipped", [f"{target} has edits that aren't built yet (pbt build puts them "
+                                        "in the model)"]), []
+    if not mt.group("m"):
+        return Result(name, "skipped", [f"{target} was built by an older pbt, so pbt can't tell whether the M "
+                                        "changed since; use pbt import --force to replace it"]), []
+    if not m_changed:
+        return Result(name, "ok", ["unchanged since the last build"]), []
+    return None, [UPDATED]
 
 
 def query_files(queries: Path) -> list[Path]:

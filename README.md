@@ -35,6 +35,9 @@ pbt build MyReport.SemanticModel --queries pyspark/   # ...or from PySpark files
 # 3. In CI: fail if generated M is stale or was edited by hand
 pbt check MyReport.SemanticModel
 
+# After changing queries in Desktop: refresh the files that can't hold unbuilt edits
+pbt import MyReport.SemanticModel --update
+
 # Find the steps that stop query folding
 pbt lint MyReport.SemanticModel
 
@@ -332,6 +335,36 @@ $ pbt lineage MyReport.SemanticModel --query Sales
 - `pbt lineage queries/Sales.sql --model MyReport.SemanticModel` traces one file; `--queries queries` traces a model with your edited SQL in place of its M, as `pbt build` would. `--query` (repeatable) picks queries, `--json` prints everything for other tools.
 - Names are Power Query's column names, which is what the model's `sourceColumn` holds; a column renamed in the model itself shows under its Power Query name.
 
+## Power BI Desktop button
+
+```bash
+pbt desktop install        # adds a "pbt" button under External Tools (run from an administrator prompt)
+pbt desktop install --lang pyspark --name "pbt PySpark"   # a second button that writes PySpark
+```
+
+Restart Desktop, open a Power BI project (`.pbip`), save it, and press **External Tools > pbt**. A console
+window shows which file it found and writes the queries to a `queries` folder next to the `.pbip`, as
+`pbt import --update` would; press Enter to close it.
+
+- **Which file:** Desktop only tells an external tool the port of its local model, not the file. pbt asks
+  Desktop through the Desktop Bridge (Options > Security > Desktop Bridge, on by default), then falls back
+  to the command line Desktop was started with (a double-clicked `.pbip`), then asks you to drag the
+  `.pbip` into the window. With several Desktop windows open and no way to tell, it lists them.
+- **Saved files only:** pbt reads the project on disk. If Desktop says there are unsaved changes, the
+  button asks before importing the saved version.
+- **Pressing it again** never loses work: a file is replaced only when it is still as pbt last wrote it
+  (pbt keeps a hash of each file it writes in `queries/.pbt-imported.json`), or when it is what pbt last
+  built into the model and only the model's query changed since. Edited files are left alone, with the
+  reason and what to run.
+- `.pbix` files and reports connected to a published model have no Power Query in the project; the button
+  says so. A model saved as `model.bim` needs Desktop's *Store semantic model using TMDL format* preview
+  feature.
+- `pbt desktop install` writes `pbt.pbitool.json` into
+  `C:\Program Files (x86)\Common Files\Microsoft Shared\Power BI Desktop\External Tools`, pointing at the
+  Python pbt is installed in (a virtual environment works). Without administrator rights it saves the file
+  in the current folder and prints the `copy` command. `--dir` writes elsewhere; `--print` only prints it.
+- `pbt desktop run --project Sales.pbip` does what the button does, from a terminal.
+
 ## Azure DevOps
 
 ```yaml
@@ -360,6 +393,7 @@ src/pbt/
   tmdl.py          find/replace M in TMDL partitions and expressions, read column definitions
   lint.py          which steps stop query folding, and why
   lineage.py       where each output column comes from
+  desktop.py       the External Tools button: find the file open in Desktop, and the .pbitool.json
   project.py       import / build / check / lint / lineage
 ```
 
@@ -378,4 +412,4 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
-- External Tools button for Power BI Desktop
+- A *build* button: `pbt build`, then ask Desktop to reload the model from disk
