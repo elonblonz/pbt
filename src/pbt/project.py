@@ -174,10 +174,18 @@ def expected_m(sql_path: Path, rel: str, name: str, lookup: ColumnLookup) -> tup
     return f"// pbt:generated from {rel} sha256:{source_hash(text)} m:{_m_hash(m_text)}\n{m_text}", q
 
 
-def build_model(model: Path, queries: Path) -> list[Result]:
+def build_model(model: Path, queries: Path, dry_run: bool = False) -> list[Result]:
+    """Compile each query file and write its M into the model.
+
+    With ``dry_run`` nothing is written: a query that would be written is reported as ``build``, or as
+    ``overwrites`` when its M in the model was changed (in Desktop, say) since pbt last built or imported it,
+    so building would replace that change.
+    """
     blocks = model_blocks(model)
     by_file = _blocks_by_file(blocks)
     lookup = ModelColumns(model, queries)
+    imported = _read_import_state(queries) if dry_run else {}
+    import_lookup: list[ModelColumns] = []  # what pbt import converts with, made only when needed
     results = []
     for path in query_files(queries):
         block = by_file.get(path.stem)
@@ -197,9 +205,38 @@ def build_model(model: Path, queries: Path) -> list[Result]:
         if _normalise(block.text) == _normalise(new):
             results.append(Result(name, "ok", ["unchanged"]))
             continue
+        warnings = [f"warning: {w}" for w in q.warnings]
+        if dry_run:
+            if not import_lookup:
+                import_lookup.append(ModelColumns(model))
+            why = _changed_outside_pbt(block, name, path, imported.get(path.name), import_lookup[0])
+            results.append(Result(name, "overwrites", [why] + warnings) if why else Result(name, "build", warnings))
+            continue
         write_block(block, new)
-        results.append(Result(name, "written", [f"warning: {w}" for w in q.warnings]))
+        results.append(Result(name, "written", warnings))
     return results
+
+
+def _changed_outside_pbt(block: MBlock, name: str, path: Path, last_imported: str | None,
+                         lookup: ColumnLookup) -> str | None:
+    """Why building ``path`` would replace a change made to the model's query, or None if pbt can't see one."""
+    first = block.text.splitlines()[0] if block.text else ""
+    mt = GENERATED.match(first)
+    if mt:
+        if mt.group("m") and mt.group("m") != _m_hash(strip_generated_header(block.text)):
+            return ("the model's query was changed since the last pbt build (in Desktop?); building replaces "
+                    f"that change with {path.name}")
+        return None
+    if last_imported is None:
+        return None  # never imported by this folder's pbt: nothing to compare with
+    try:
+        code, _ = convert_m(block.text, name, "pyspark" if path.suffix == ".py" else "sql", lookup)
+    except (ir.Unsupported, ValueError):
+        return None
+    if source_hash(code) != last_imported:
+        return ("the model's query was changed since pbt imported it (in Desktop?); building replaces that change "
+                f"with {path.name}")
+    return None
 
 
 def check_model(model: Path, queries: Path) -> list[Result]:

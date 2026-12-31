@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -10,7 +11,8 @@ import typer
 from . import __version__, desktop, ir
 from .lint import QueryLint
 from .lineage import format_lineage
-from .project import build_model, check_model, compile_query, convert_m, import_model, lineage_path, lint_path
+from .project import (build_model, check_model, compile_query, convert_m, import_model, lineage_path, lint_path,
+                      query_files)
 from .schema import ModelColumns
 
 app = typer.Typer(help="pbt: edit Power Query as Spark SQL or PySpark, and compile it back to M.",
@@ -18,7 +20,7 @@ app = typer.Typer(help="pbt: edit Power Query as Spark SQL or PySpark, and compi
 
 ICONS = {"full": "✔", "ok": "✔", "written": "✎", "partial": "◐", "failed": "✘", "error": "✘",
          "stale": "!", "edited": "!", "skipped": "·", "folds": "✔", "breaks": "!", "no-fold": "·",
-         "unknown": "?", "traced": "✔"}
+         "unknown": "?", "traced": "✔", "build": "✎", "overwrites": "!"}
 
 
 def _report(results) -> None:
@@ -225,24 +227,32 @@ def desktop_run(
         raise typer.Exit(code)
 
 
+def _open_project(server: str | None, project: Path | None, what: str) -> desktop.OpenFile:
+    """The project the button is for: given with --project, or the file Desktop has open."""
+    if project is not None:
+        return desktop.OpenFile(path=project, how="--project")
+    found = desktop.find_open_file(server)
+    for note in found.notes:
+        typer.echo(f"· {note}")
+    if found.path is not None:
+        typer.echo(f"Power BI Desktop has {found.path} open ({found.how}).")
+    elif _interactive():
+        chosen = _ask_for_project(found)
+        if chosen is not None:
+            found.pick(chosen)
+    if found.path is None:
+        hint = ("pbt desktop run --project <file.pbip>, or pbt import <folder>" if what == "import"
+                else "pbt desktop build --project <file.pbip> --no-reload, or pbt build <folder>")
+        raise desktop.DesktopError(f"no project to {what}. Run {hint}")
+    return found
+
+
 def _desktop_import(server: str | None, project: Path | None, out: Path | None, lang: str, force: bool) -> int:
     if lang not in ("sql", "pyspark"):
         raise desktop.DesktopError("--lang must be sql or pyspark")
-    unsaved = None
-    if project is None:
-        found = desktop.find_open_file(server)
-        for note in found.notes:
-            typer.echo(f"· {note}")
-        project, unsaved = found.path, found.unsaved
-        if project is not None:
-            typer.echo(f"Power BI Desktop has {project} open ({found.how}).")
-        elif _interactive():
-            project = _ask_for_project(found)
-        if project is None:
-            raise desktop.DesktopError("no project to import. Run pbt desktop run --project <file.pbip>, "
-                                       "or pbt import <folder>")
-    model = desktop.model_for_file(project)
-    if unsaved:
+    found = _open_project(server, project, "import")
+    model = desktop.model_for_file(found.path)
+    if found.unsaved:
         typer.echo("! Desktop has unsaved changes. pbt reads the saved files, so those changes won't be in the "
                    "queries it writes.")
         if _interactive() and not typer.confirm("Import the saved version anyway?", default=False):
@@ -259,37 +269,198 @@ def _desktop_import(server: str | None, project: Path | None, out: Path | None, 
     return 0
 
 
+@desktop_app.command("build")
+def desktop_build(
+    server: str = typer.Option(None, "--server", help="Desktop's %server% (localhost:port)."),
+    database: str = typer.Option(None, "--database", help="Desktop's %database% (not needed by pbt)."),
+    project: Path = typer.Option(None, "--project", help="The .pbip file or project folder; skips asking Desktop "
+                                                         "(and so can't reload it: use --no-reload)."),
+    queries: Path = typer.Option(None, "--queries", help="Folder of query files (default: the queries folder "
+                                                         "next to the .pbip)."),
+    force: bool = typer.Option(False, "--force", help="Build even over queries changed in Desktop since pbt "
+                                                      "last built or imported them, without asking."),
+    reload: bool = typer.Option(True, "--reload/--no-reload", help="Ask Desktop to reload the model afterwards."),
+    pause: bool = typer.Option(True, "--pause/--no-pause", help="Wait for Enter before closing the window."),
+) -> None:
+    """What the build button runs: pbt build on the model open in Desktop, then reload it from disk."""
+    code = 0
+    try:
+        code = _desktop_build(server, project, queries, force, reload)
+    except desktop.DesktopError as exc:
+        typer.echo(f"✘ {exc}", err=True)
+        code = 1
+    finally:
+        if pause and _interactive():
+            typer.prompt("\nPress Enter to close", default="", show_default=False, prompt_suffix="")
+    if code:
+        raise typer.Exit(code)
+
+
+class _cwd:
+    """Run in another folder, so the generated header names queries/X.sql as pbt build run there would."""
+
+    def __init__(self, folder: Path):
+        self.folder, self.before = folder, None
+
+    def __enter__(self):
+        self.before = Path.cwd()
+        os.chdir(self.folder)
+
+    def __exit__(self, *exc):
+        os.chdir(self.before)
+
+
+REOPEN = "close Desktop without saving, then open {path} again"
+
+
+def _desktop_build(server: str | None, project: Path | None, queries: Path | None, force: bool,
+                   reload: bool) -> int:
+    found = _open_project(server, project, "build")
+    model = desktop.model_for_file(found.path)
+    if found.unsaved:
+        raise desktop.DesktopError("Desktop has unsaved changes. Reloading would drop them, and saving them after "
+                                   "the build would overwrite it. Save in Desktop (Ctrl+S), then press the button "
+                                   "again.")
+    queries = (queries or model.parent / "queries").resolve()
+    if not queries.is_dir() or not query_files(queries):
+        raise desktop.DesktopError(f"no query files in {queries}. Press the pbt (import) button first, edit the "
+                                   "files, then build")
+    model = model.resolve()
+    can_reload = reload and found.pid is not None
+    if reload and not can_reload:
+        why = ("with --project pbt doesn't ask Desktop" if found.how == "--project"
+               else "pbt can't reach this Desktop window through the Desktop Bridge")
+        typer.echo(f"! {why}, so it can't check for unsaved changes or reload the model. After the build, "
+                   f"{REOPEN.format(path=found.path)}.")
+        if not _interactive():
+            raise desktop.DesktopError("not building without a way to check for unsaved changes. Use --no-reload "
+                                       "to build anyway")
+        if not typer.confirm("Is everything saved in Desktop? Build anyway?", default=False):
+            typer.echo("Nothing written.")
+            return 0
+
+    with _cwd(model.parent):
+        preview = build_model(model, queries, dry_run=True)
+        typer.echo(f"Building {queries} into {model.name}:\n")
+        _report(preview)
+        todo = [r for r in preview if r.status in ("build", "overwrites")]
+        errors = [r for r in preview if r.status == "error"]
+        overwrites = [r for r in todo if r.status == "overwrites"]
+        if not todo:
+            typer.echo("\nNothing to build: the model already has what the query files say.")
+            return 1 if errors else 0
+        if errors:
+            typer.echo(f"\n{len(errors)} quer{'y' if len(errors) == 1 else 'ies'} can't be built and stay as they "
+                       "are in the model.")
+        if overwrites and not force:
+            typer.echo(f"\n! {len(overwrites)} of these {'was' if len(overwrites) == 1 else 'were'} changed in the "
+                       "model since pbt last wrote or read it. Building replaces that change. To keep it instead, "
+                       "press the pbt (import) button first.")
+            if not _interactive():
+                raise desktop.DesktopError("not replacing changes made in the model without asking. Use --force "
+                                           "to build anyway")
+            if not typer.confirm(f"Replace {'it' if len(overwrites) == 1 else 'them'}?", default=False):
+                typer.echo("Nothing written.")
+                return 0
+        elif _interactive() and not typer.confirm(
+                f"\nBuild {len(todo)} quer{'y' if len(todo) == 1 else 'ies'}"
+                f"{' and reload Desktop' if can_reload else ''}?", default=True):
+            typer.echo("Nothing written.")
+            return 0
+        results = build_model(model, queries)
+    written = [r.name for r in results if r.status == "written"]
+    typer.echo(f"\n✎ built {len(written)} quer{'y' if len(written) == 1 else 'ies'} into {model.name}: "
+               f"{', '.join(written)}")
+    code = 1 if errors else 0
+    if not reload:
+        return code
+    if not can_reload:
+        typer.echo(f"To see the build, {REOPEN.format(path=found.path)}.")
+        return code
+    return _reload(found) or code
+
+
+def _reload(found: desktop.OpenFile) -> int:
+    """Ask the Desktop window to reload the project; 1 (with what to do instead) if it can't."""
+    reopen = REOPEN.format(path=found.path)
+    try:
+        state = desktop.bridge_state(found.pid)
+    except (OSError, desktop.DesktopError) as exc:
+        typer.echo(f"✘ couldn't ask Desktop again ({exc}). The build is on disk: {reopen}.", err=True)
+        return 1
+    if state.get("hasUnsavedChanges") is True:
+        typer.echo("✘ Desktop has unsaved changes made during the build, so pbt didn't reload it. The build is on "
+                   f"disk: {reopen}; or save those changes in Desktop, which overwrites the build, and press the "
+                   "button again.", err=True)
+        return 1
+    methods = desktop.bridge_methods(found.pid)
+    if methods is not None and desktop.RELOAD not in methods:
+        typer.echo(f"✘ this version of Desktop can't reload a project from disk. The build is on disk: {reopen}.",
+                   err=True)
+        return 1
+    typer.echo("Asking Desktop to reload the model from disk...")
+    try:
+        desktop.reload_from_disk(found.pid)
+    except (OSError, desktop.DesktopError) as exc:
+        typer.echo(f"✘ reload failed: {exc}. The build is on disk: {reopen}.", err=True)
+        return 1
+    typer.echo("✔ Desktop reloaded the model. Refresh to see the data the new queries return.")
+    return 0
+
+
 @desktop_app.command("install")
 def desktop_install(
-    folder: Path = typer.Option(None, "--dir", help="Where to write pbt.pbitool.json (default: Desktop's "
+    folder: Path = typer.Option(None, "--dir", help="Where to write the .pbitool.json files (default: Desktop's "
                                                     "External Tools folder)."),
-    lang: str = typer.Option("sql", "--lang", help="sql | pyspark: what the button writes."),
-    name: str = typer.Option("pbt", "--name", help="The button's caption in Desktop."),
-    print_only: bool = typer.Option(False, "--print", help="Print the file instead of writing it."),
+    lang: str = typer.Option("sql", "--lang", help="sql | pyspark: what the import button writes."),
+    name: str = typer.Option("pbt", "--name", help="The import button's caption in Desktop (the build button "
+                                                   "gets the same, plus ' build')."),
+    button: str = typer.Option(None, "--button", help="import | build | both (default: both; with --print, "
+                                                      "import)."),
+    print_only: bool = typer.Option(False, "--print", help="Print one button's file instead of writing it."),
 ) -> None:
-    """Add a pbt button to Power BI Desktop's External Tools ribbon."""
+    """Add pbt buttons to Power BI Desktop's External Tools ribbon: import, and build + reload."""
     import json
     if lang not in ("sql", "pyspark"):
         raise typer.BadParameter("--lang must be sql or pyspark")
-    text = json.dumps(desktop.tool_definition(sys.executable, lang, name), indent=2) + "\n"
+    if button not in (None, "import", "build", "both"):
+        raise typer.BadParameter("--button must be import, build or both")
+    if print_only and button == "both":
+        raise typer.BadParameter("--print shows one file: use --button import or --button build")
+    button = button or ("import" if print_only else "both")
+    files = []
+    if button in ("import", "both"):
+        files.append((desktop.TOOL_FILE, name, desktop.tool_definition(sys.executable, lang, name)))
+    if button in ("build", "both"):
+        caption = f"{name} build"
+        files.append((desktop.BUILD_TOOL_FILE, caption,
+                      desktop.tool_definition(sys.executable, lang, caption, button="build")))
+    texts = [(f, caption, json.dumps(d, indent=2) + "\n") for f, caption, d in files]
     if print_only:
-        typer.echo(text, nl=False)
+        typer.echo(texts[0][2], nl=False)
         return
     folder = folder or desktop.default_tools_dir()
     if folder is None:
         typer.echo("✘ no Common Files folder here (not Windows?). Use --dir or --print.", err=True)
         raise typer.Exit(1)
-    target = folder / desktop.TOOL_FILE
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        for file, _, text in texts:
+            (folder / file).write_text(text, encoding="utf-8")
     except PermissionError:
-        local = Path(desktop.TOOL_FILE)
-        local.write_text(text, encoding="utf-8")
-        typer.echo(f"✘ writing to {folder} needs administrator rights. pbt saved {local.resolve()} instead; "
-                   f"from an administrator prompt, run:\n    copy \"{local.resolve()}\" \"{folder}\"", err=True)
+        commands = []
+        for file, _, text in texts:
+            local = Path(file)
+            local.write_text(text, encoding="utf-8")
+            commands.append(f"    copy \"{local.resolve()}\" \"{folder}\"")
+        saved = " and ".join(str(Path(f).resolve()) for f, _, _ in texts)
+        typer.echo(f"✘ writing to {folder} needs administrator rights. pbt saved {saved} instead; "
+                   "from an administrator prompt, run:\n" + "\n".join(commands), err=True)
         raise typer.Exit(1)
-    typer.echo(f"✔ wrote {target}\nRestart Power BI Desktop: the {name} button is under External Tools.")
+    for file, _, _ in texts:
+        typer.echo(f"✔ wrote {folder / file}")
+    captions = " and ".join(caption for _, caption, _ in texts)
+    typer.echo(f"Restart Power BI Desktop: {captions} {'is' if len(texts) == 1 else 'are'} under External Tools.")
 
 
 @app.command()

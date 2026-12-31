@@ -1,4 +1,5 @@
-"""Power BI Desktop's External Tools button: find the model open in Desktop, then import its queries.
+"""Power BI Desktop's External Tools buttons: find the model open in Desktop, then import its queries, or
+build them back into it and ask Desktop to reload it from disk (``file.reload/v1``).
 
 Desktop starts an external tool with ``%server%`` (``localhost:<port>`` of the model's local Analysis
 Services instance) and ``%database%``, never with the file it has open. pbt finds the file, in order:
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable
 
 TOOL_FILE = "pbt.pbitool.json"
+BUILD_TOOL_FILE = "pbt-build.pbitool.json"
 TOOLS_SUBDIR = Path("Microsoft Shared") / "Power BI Desktop" / "External Tools"
 PIPE_DIR = "\\\\.\\pipe\\"
 PIPE_PREFIX = "pbi-desktop-bridge-"
@@ -60,16 +62,26 @@ class DesktopError(Exception):
 # --------------------------------------------------------------------------- the .pbitool.json
 
 
-def tool_definition(python: str, lang: str = "sql", name: str = "pbt") -> dict:
-    """The External Tools file. It runs ``python -m pbt``, so it works from a virtual environment too."""
-    args = '-m pbt desktop run --server "%server%" --database "%database%"'
-    if lang != "sql":
-        args += f" --lang {lang}"
-    what = "PySpark" if lang == "pyspark" else "Spark SQL"
+def tool_definition(python: str, lang: str = "sql", name: str = "pbt", button: str = "import") -> dict:
+    """The External Tools file. It runs ``python -m pbt``, so it works from a virtual environment too.
+
+    ``button`` is ``import`` (``pbt desktop run``) or ``build`` (``pbt desktop build``, which reads .sql and
+    PySpark files alike, so ``lang`` doesn't apply).
+    """
+    if button == "build":
+        args = '-m pbt desktop build --server "%server%" --database "%database%"'
+        description = ("Build the query files in queries/ into this model, then reload it in Desktop (pbt). "
+                       "Save the model first.")
+    else:
+        args = '-m pbt desktop run --server "%server%" --database "%database%"'
+        if lang != "sql":
+            args += f" --lang {lang}"
+        what = "PySpark" if lang == "pyspark" else "Spark SQL"
+        description = f"Import this model's Power Query as {what} files (pbt). Save the model first."
     return {
         "version": "1.0.0",
         "name": name,
-        "description": f"Import this model's Power Query as {what} files (pbt). Save the model first.",
+        "description": description,
         "path": python,
         "arguments": args,
         "iconData": "image/png;base64," + ICON_PNG,
@@ -230,14 +242,42 @@ def _with_timeout(fn: Callable[[], dict], seconds: float) -> dict:
     return box["value"]
 
 
-def bridge_state(pid: int, timeout: float = 5.0) -> dict:
-    """``currentFilePath`` and ``hasUnsavedChanges`` of one Desktop window (Windows only)."""
+def bridge_call(pid: int, method: str, params: dict | None = None, timeout: float = 5.0) -> dict:
+    """One Desktop Bridge request to one Desktop window (Windows only)."""
 
     def ask() -> dict:
         with open(f"{PIPE_DIR}{PIPE_PREFIX}{pid}", "r+b", buffering=0) as pipe:
-            return rpc(pipe, "application.state.get/v1")
+            return rpc(pipe, method, params)
 
     return _with_timeout(ask, timeout)
+
+
+def bridge_state(pid: int, timeout: float = 5.0) -> dict:
+    """``currentFilePath`` and ``hasUnsavedChanges`` of one Desktop window (Windows only)."""
+    return bridge_call(pid, "application.state.get/v1", timeout=timeout)
+
+
+RELOAD = "file.reload/v1"
+RELOAD_TIMEOUT = 300.0  # re-applying a model definition can take a while on a big model
+
+
+def bridge_methods(pid: int, call: Callable[..., dict] | None = None) -> set[str] | None:
+    """The methods this Desktop's bridge offers (``bridge.manifest``), or None if it won't say."""
+    try:
+        manifest = (call or bridge_call)(pid, "bridge.manifest")
+    except (OSError, DesktopError):
+        return None
+    methods = manifest.get("methods")
+    if not isinstance(methods, list):
+        return None
+    return {m["name"] for m in methods if isinstance(m, dict) and isinstance(m.get("name"), str)}
+
+
+def reload_from_disk(pid: int, call: Callable[..., dict] | None = None, timeout: float = RELOAD_TIMEOUT) -> None:
+    """Ask Desktop to reload the open project from disk, model definition included."""
+    result = (call or bridge_call)(pid, RELOAD, {"reloadModelDefinition": True}, timeout=timeout)
+    if result.get("success") is not True:
+        raise DesktopError(f"Desktop answered {RELOAD} without success: {json.dumps(result)}")
 
 
 def bridge_pids(names: list[str] | None = None) -> list[int]:
@@ -337,6 +377,14 @@ class OpenFile:
     how: str = ""
     choices: list[Path] = field(default_factory=list)  # several Desktop windows, none known to be ours
     notes: list[str] = field(default_factory=list)
+    pid: int | None = None  # the Desktop window whose bridge answered, to ask it again (reload)
+    windows: list[tuple[int, bool | None]] = field(default_factory=list)  # (pid, unsaved) of each choice
+
+    def pick(self, path: Path) -> None:
+        """The person chose one of ``choices``: take that window's process and unsaved state."""
+        self.path = path
+        if path in self.choices and len(self.windows) == len(self.choices):
+            self.pid, self.unsaved = self.windows[self.choices.index(path)]
 
 
 def find_open_file(server: str | None, *, is_windows: bool | None = None,
@@ -364,7 +412,7 @@ def find_open_file(server: str | None, *, is_windows: bool | None = None,
         candidates = []
         found.notes.append("this Desktop window has no Desktop Bridge pipe (older Desktop, or turned off in "
                            "Options > Security > Desktop Bridge)")
-    answers: list[tuple[Path, bool | None]] = []
+    answers: list[tuple[Path, bool | None, int]] = []
     for pid in candidates:
         try:
             st = state(pid)
@@ -373,15 +421,16 @@ def find_open_file(server: str | None, *, is_windows: bool | None = None,
             continue
         if st.get("currentFilePath"):
             unsaved = st.get("hasUnsavedChanges")
-            answers.append((Path(st["currentFilePath"]), unsaved if isinstance(unsaved, bool) else None))
+            answers.append((Path(st["currentFilePath"]), unsaved if isinstance(unsaved, bool) else None, pid))
         elif len(candidates) == 1:
             found.notes.append("Desktop says no file is open: save the model as a Power BI project (.pbip) first")
     if len(answers) == 1:
-        found.path, found.unsaved = answers[0]
+        found.path, found.unsaved, found.pid = answers[0]
         found.how = "Desktop Bridge"
         return found
     if len(answers) > 1:
         found.choices = [a[0] for a in answers]
+        found.windows = [(a[2], a[1]) for a in answers]
         found.notes.append("several Desktop windows are open and pbt couldn't tell which one pressed the button")
         return found
     if desktop is not None:

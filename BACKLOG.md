@@ -347,9 +347,27 @@ the top unchecked item and follows your notes.
       *To decide (Lewis):* `queries/.pbt-imported.json` is a new file next to the queries. It only holds a hash
       per file and is worth committing (so a teammate's button press knows the files too). Say if you'd rather
       it lived elsewhere or was gitignored.
-- [ ] **Build button:** a second External Tools entry that runs `pbt build` on the open project, then asks
+- [x] **Build button:** a second External Tools entry that runs `pbt build` on the open project, then asks
       Desktop to reload it from disk (Desktop Bridge `file.reload/v1` with `reloadModelDefinition: true`).
-      Must refuse when Desktop has unsaved changes (a reload would drop them, a later save would overwrite the
-      build), and show `pbt check`'s view first. Needs a real Desktop to check that a reload picks up TMDL edits.
+      Done as **`pbt desktop build`**; `pbt desktop install` now writes both buttons (`pbt` and `pbt build`,
+      in `pbt-build.pbitool.json`; `--button import|build` for one). It finds the open file as the import
+      button does, then: refuses when Desktop has unsaved changes; shows what would change (a dry run of
+      `pbt build`, which also catches first builds that `pbt check` doesn't list) and asks; builds the
+      `queries` folder next to the `.pbip`, run from the project folder so the header says
+      `queries/X.sql` wherever Desktop starts the tool; asks the bridge again (no reload if changes appeared
+      meanwhile), checks `bridge.manifest` lists `file.reload/v1`, and reloads. Any failure says "the build is
+      on disk: close Desktop without saving, then open X again". New in the dry run: a query whose M was
+      changed in the model since pbt last built it (`m:` hash) or imported it (`.pbt-imported.json`) is
+      `overwrites`; the button asks before replacing those, `--force` doesn't. Without a bridge it asks
+      "is everything saved?", builds, and says to reopen (no console: refused; `--no-reload` builds anyway).
+      Fixed on the way: picking one of several Desktop windows now takes that window's unsaved state, so the
+      import button warns about it too.
+      *To check (Lewis):* the whole reload is tested against a fake bridge only (method names and
+      `reloadModelDefinition` from Microsoft's Desktop Bridge page). Worth one real press: does the reload
+      show the new M in Power Query editor, does Desktop then think the file has unsaved changes, and does it
+      want a data refresh? The reload can take a while on a big model; pbt waits up to 5 minutes.
+      *To decide (Lewis):* a query changed in Desktop and also in its file is only caught when the folder's
+      `.pbt-imported.json` or the build header knows the old M. pbt asks; it never merges. And a newer pbt
+      converting the same M differently also looks like "changed since import" (an extra question, no loss).
 - [ ] **`pbt desktop run --lint` / `--lineage`:** the same button flow for `pbt lint` (folding report in the
       console) and `pbt lineage --json` written next to the `.pbip`. Small once the build button exists.

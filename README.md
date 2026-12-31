@@ -338,13 +338,26 @@ $ pbt lineage MyReport.SemanticModel --query Sales
 ## Power BI Desktop button
 
 ```bash
-pbt desktop install        # adds a "pbt" button under External Tools (run from an administrator prompt)
-pbt desktop install --lang pyspark --name "pbt PySpark"   # a second button that writes PySpark
+pbt desktop install        # adds "pbt" and "pbt build" under External Tools (run from an administrator prompt)
+pbt desktop install --lang pyspark --name "pbt PySpark" --button import   # another import button, for PySpark
 ```
 
 Restart Desktop, open a Power BI project (`.pbip`), save it, and press **External Tools > pbt**. A console
 window shows which file it found and writes the queries to a `queries` folder next to the `.pbip`, as
 `pbt import --update` would; press Enter to close it.
+
+Edit the files, then press **External Tools > pbt build**. It shows what `pbt build` would change, asks,
+builds the `queries` folder into the model, and asks Desktop to reload the project from disk (Desktop
+Bridge `file.reload/v1`), so the new queries show in Desktop without closing it.
+
+- **Save first:** if Desktop has unsaved changes, the build button stops. Reloading would drop them, and
+  saving them afterwards would overwrite the build. It also won't reload if changes appear while it builds.
+- **Changes made in Desktop:** if a query was changed in the model since pbt last built or imported it
+  (edited in Desktop's Power Query editor, say), building would replace that change. The button lists those
+  queries and asks first (`--force` skips the question). To keep the Desktop change, press **pbt** first.
+- **No Desktop Bridge** (an older Desktop, or turned off): pbt can't check for unsaved changes or reload,
+  so it asks whether everything is saved, builds, and tells you to close Desktop without saving and open
+  the project again.
 
 - **Which file:** Desktop only tells an external tool the port of its local model, not the file. pbt asks
   Desktop through the Desktop Bridge (Options > Security > Desktop Bridge, on by default), then falls back
@@ -359,11 +372,13 @@ window shows which file it found and writes the queries to a `queries` folder ne
 - `.pbix` files and reports connected to a published model have no Power Query in the project; the button
   says so. A model saved as `model.bim` needs Desktop's *Store semantic model using TMDL format* preview
   feature.
-- `pbt desktop install` writes `pbt.pbitool.json` into
+- `pbt desktop install` writes `pbt.pbitool.json` and `pbt-build.pbitool.json` into
   `C:\Program Files (x86)\Common Files\Microsoft Shared\Power BI Desktop\External Tools`, pointing at the
-  Python pbt is installed in (a virtual environment works). Without administrator rights it saves the file
-  in the current folder and prints the `copy` command. `--dir` writes elsewhere; `--print` only prints it.
-- `pbt desktop run --project Sales.pbip` does what the button does, from a terminal.
+  Python pbt is installed in (a virtual environment works). Without administrator rights it saves the files
+  in the current folder and prints the `copy` commands. `--button import` or `--button build` writes one;
+  `--dir` writes elsewhere; `--print` only prints one.
+- `pbt desktop run --project Sales.pbip` does what the import button does, from a terminal, and
+  `pbt desktop build --project Sales.pbip --no-reload` what the build button does, without the reload.
 
 ## Azure DevOps
 
@@ -393,7 +408,7 @@ src/pbt/
   tmdl.py          find/replace M in TMDL partitions and expressions, read column definitions
   lint.py          which steps stop query folding, and why
   lineage.py       where each output column comes from
-  desktop.py       the External Tools button: find the file open in Desktop, and the .pbitool.json
+  desktop.py       the External Tools buttons: find the file open in Desktop, reload it, the .pbitool.json
   project.py       import / build / check / lint / lineage
 ```
 
@@ -412,4 +427,4 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
 
-- A *build* button: `pbt build`, then ask Desktop to reload the model from disk
+- `pbt lint` and `pbt lineage` from the Desktop button
