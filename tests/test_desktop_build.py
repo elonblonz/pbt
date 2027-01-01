@@ -335,8 +335,9 @@ def test_build_tool_definition():
 
 def test_install_writes_both_buttons(tmp_path):
     folder = tmp_path / "External Tools"
-    r = run("desktop", "install", "--dir", str(folder), "--name", "pbt SQL")
+    r = run("desktop", "install", "--dir", str(folder), "--name", "pbt SQL", "--button", "both")
     assert r.exit_code == 0, r.output
+    assert sorted(p.name for p in folder.iterdir()) == ["pbt-build.pbitool.json", "pbt.pbitool.json"]
     imp = json.loads((folder / "pbt.pbitool.json").read_text(encoding="utf-8"))
     build = json.loads((folder / "pbt-build.pbitool.json").read_text(encoding="utf-8"))
     assert imp["name"] == "pbt SQL" and "desktop run" in imp["arguments"]
@@ -352,7 +353,8 @@ def test_install_one_button(tmp_path):
     r = run("desktop", "install", "--print", "--button", "build")
     assert "desktop build" in json.loads(r.output)["arguments"]
     assert run("desktop", "install", "--print", "--button", "both").exit_code != 0
-    assert run("desktop", "install", "--button", "lint").exit_code != 0
+    assert run("desktop", "install", "--button", "lint,nonsense").exit_code != 0
+    assert run("desktop", "install", "--button", "nonsense").exit_code != 0
 
 
 def test_install_without_rights_saves_both_and_says_how(tmp_path, monkeypatch):
@@ -362,7 +364,7 @@ def test_install_without_rights_saves_both_and_says_how(tmp_path, monkeypatch):
         raise PermissionError("denied")
 
     monkeypatch.setattr(Path, "mkdir", deny)
-    r = run("desktop", "install", "--dir", str(tmp_path / "locked"))
+    r = run("desktop", "install", "--dir", str(tmp_path / "locked"), "--button", "both")
     assert r.exit_code == 1
     assert (tmp_path / "pbt.pbitool.json").exists() and (tmp_path / "pbt-build.pbitool.json").exists()
     assert r.output.count("copy \"") == 2

@@ -1,5 +1,6 @@
-"""Power BI Desktop's External Tools buttons: find the model open in Desktop, then import its queries, or
-build them back into it and ask Desktop to reload it from disk (``file.reload/v1``).
+"""Power BI Desktop's External Tools buttons: find the model open in Desktop, then import its queries,
+build them back into it and ask Desktop to reload it from disk (``file.reload/v1``), report the steps that
+stop query folding, or trace where its columns come from.
 
 Desktop starts an external tool with ``%server%`` (``localhost:<port>`` of the model's local Analysis
 Services instance) and ``%database%``, never with the file it has open. pbt finds the file, in order:
@@ -27,6 +28,12 @@ from typing import BinaryIO, Callable
 
 TOOL_FILE = "pbt.pbitool.json"
 BUILD_TOOL_FILE = "pbt-build.pbitool.json"
+LINT_TOOL_FILE = "pbt-lint.pbitool.json"
+LINEAGE_TOOL_FILE = "pbt-lineage.pbitool.json"
+BUTTONS = ("import", "build", "lint", "lineage")
+TOOL_FILES = {"import": TOOL_FILE, "build": BUILD_TOOL_FILE, "lint": LINT_TOOL_FILE,
+              "lineage": LINEAGE_TOOL_FILE}
+LINEAGE_SUFFIX = ".lineage.json"
 TOOLS_SUBDIR = Path("Microsoft Shared") / "Power BI Desktop" / "External Tools"
 PIPE_DIR = "\\\\.\\pipe\\"
 PIPE_PREFIX = "pbi-desktop-bridge-"
@@ -65,13 +72,23 @@ class DesktopError(Exception):
 def tool_definition(python: str, lang: str = "sql", name: str = "pbt", button: str = "import") -> dict:
     """The External Tools file. It runs ``python -m pbt``, so it works from a virtual environment too.
 
-    ``button`` is ``import`` (``pbt desktop run``) or ``build`` (``pbt desktop build``, which reads .sql and
-    PySpark files alike, so ``lang`` doesn't apply).
+    ``button`` is ``import`` (``pbt desktop run``), ``build`` (``pbt desktop build``, which reads .sql and
+    PySpark files alike, so ``lang`` doesn't apply), ``lint`` (``pbt desktop lint``) or ``lineage``
+    (``pbt desktop lineage``); those two read the model's M, so ``lang`` doesn't apply to them either.
     """
+    if button not in BUTTONS:
+        raise ValueError(f"unknown button {button!r}")
     if button == "build":
         args = '-m pbt desktop build --server "%server%" --database "%database%"'
         description = ("Build the query files in queries/ into this model, then reload it in Desktop (pbt). "
                        "Save the model first.")
+    elif button == "lint":
+        args = '-m pbt desktop lint --server "%server%" --database "%database%"'
+        description = "Show the steps in this model's Power Query that stop query folding (pbt). Save the model first."
+    elif button == "lineage":
+        args = '-m pbt desktop lineage --server "%server%" --database "%database%"'
+        description = ("Show where each column of this model's queries comes from, and save it as "
+                       f"<model>{LINEAGE_SUFFIX} next to the .pbip (pbt). Save the model first.")
     else:
         args = '-m pbt desktop run --server "%server%" --database "%database%"'
         if lang != "sql":
@@ -86,6 +103,33 @@ def tool_definition(python: str, lang: str = "sql", name: str = "pbt", button: s
         "arguments": args,
         "iconData": "image/png;base64," + ICON_PNG,
     }
+
+
+def parse_buttons(value: str | None, print_only: bool = False) -> list[str]:
+    """``--button``: one of BUTTONS, a comma list of them, ``both`` (import and build) or ``all``.
+
+    Default: every button, or ``import`` with ``--print`` (which shows one file).
+    """
+    if not value:
+        return ["import"] if print_only else list(BUTTONS)
+    chosen: list[str] = []
+    for part in value.split(","):
+        part = part.strip().lower()
+        names = {"all": list(BUTTONS), "both": ["import", "build"]}.get(part, [part])
+        for name in names:
+            if name not in BUTTONS:
+                raise ValueError(f"unknown button {part!r}: use {', '.join(BUTTONS)}, both or all")
+            if name not in chosen:
+                chosen.append(name)
+    if print_only and len(chosen) != 1:
+        raise ValueError("--print shows one file: use --button " + " or --button ".join(BUTTONS))
+    return chosen
+
+
+def lineage_file(model: Path) -> Path:
+    """Where the lineage button saves the JSON: ``Sales.lineage.json`` next to ``Sales.pbip``."""
+    stem = model.name[:-len(".SemanticModel")] if model.name.endswith(".SemanticModel") else model.name
+    return model.parent / f"{stem}{LINEAGE_SUFFIX}"
 
 
 def default_tools_dir(env: dict | None = None) -> Path | None:

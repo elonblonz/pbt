@@ -369,5 +369,35 @@ the top unchecked item and follows your notes.
       *To decide (Lewis):* a query changed in Desktop and also in its file is only caught when the folder's
       `.pbt-imported.json` or the build header knows the old M. pbt asks; it never merges. And a newer pbt
       converting the same M differently also looks like "changed since import" (an extra question, no loss).
-- [ ] **`pbt desktop run --lint` / `--lineage`:** the same button flow for `pbt lint` (folding report in the
+- [x] **`pbt desktop run --lint` / `--lineage`:** the same button flow for `pbt lint` (folding report in the
       console) and `pbt lineage --json` written next to the `.pbip`. Small once the build button exists.
+      Done as **`pbt desktop lint`** and **`pbt desktop lineage`** (separate commands, like `pbt desktop build`),
+      with two more buttons, **pbt lint** (`pbt-lint.pbitool.json`) and **pbt lineage**
+      (`pbt-lineage.pbitool.json`). Both find the open file as the other buttons do, warn about unsaved
+      changes and ask before reading the saved version, and change nothing in the model. Lint prints the
+      same report as `pbt lint` (exit 1 when a step stops folding, as `pbt lint`). Lineage prints the
+      `pbt lineage` report and saves exactly what `pbt lineage --json` prints as `<Model>.lineage.json` next
+      to the `.pbip` (replaced on each press; `--out` for elsewhere; `--queries` traces the query files
+      instead of the model's M). `pbt desktop install` now writes all four buttons; `--button` takes one
+      name, a comma list (`lint,lineage`), `both` (import and build, the old default) or `all`.
+      *To decide (Lewis):* four buttons under External Tools may be more than you want on the ribbon;
+      `pbt desktop install --button both` gives the old two. If you'd rather the default stayed at two, say so.
+      *To decide (Lewis):* `Sample.lineage.json` lands next to the `.pbip`, so it shows up in git. Commit it
+      (a lineage record that diffs with each change) or gitignore it; pbt doesn't choose.
+
+## Proposed next (added by the nightly session on 2 Jan 2027: the roadmap is done)
+
+Lewis: these are suggestions, not from your roadmap. Delete, reorder or add notes; the nightly session takes
+the top unchecked item as before.
+
+- [ ] **Parameters inside expressions.** `[OrderDate] >= StartDate` where `StartDate` is a model parameter is
+      flagged today. Map to a Spark SQL named parameter (`:StartDate`, as Databricks SQL writes them) and
+      back, keeping the parameter's type from its TMDL `expression`; PySpark view reads it from a dict.
+- [ ] **Pivot** (`Table.Pivot`) ⇄ Spark `PIVOT (agg(Value) FOR Attribute IN (…))`, with the value list
+      from the M step. Flagged today; common in finance models.
+- [ ] **`pbt lint --queries`** (and on the lint button): lint the edited query files as `pbt build` would
+      write them, so folding is checked before building.
+- [ ] **Rank within a group:** `Table.Group(… "All Rows" …)` + `Table.AddIndexColumn` inside it + expand ⇄
+      `ROW_NUMBER() OVER (PARTITION BY … ORDER BY …)`. Desktop's usual "rank per customer" recipe;
+      `PARTITION BY` is refused today.
+- [ ] **`pbt lineage --md`:** the lineage as a Markdown table per query, for handover documents.

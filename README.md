@@ -335,10 +335,11 @@ $ pbt lineage MyReport.SemanticModel --query Sales
 - `pbt lineage queries/Sales.sql --model MyReport.SemanticModel` traces one file; `--queries queries` traces a model with your edited SQL in place of its M, as `pbt build` would. `--query` (repeatable) picks queries, `--json` prints everything for other tools.
 - Names are Power Query's column names, which is what the model's `sourceColumn` holds; a column renamed in the model itself shows under its Power Query name.
 
-## Power BI Desktop button
+## Power BI Desktop buttons
 
 ```bash
-pbt desktop install        # adds "pbt" and "pbt build" under External Tools (run from an administrator prompt)
+pbt desktop install        # adds "pbt", "pbt build", "pbt lint" and "pbt lineage" under External Tools
+                           # (run from an administrator prompt)
 pbt desktop install --lang pyspark --name "pbt PySpark" --button import   # another import button, for PySpark
 ```
 
@@ -359,12 +360,21 @@ Bridge `file.reload/v1`), so the new queries show in Desktop without closing it.
   so it asks whether everything is saved, builds, and tells you to close Desktop without saving and open
   the project again.
 
+Two more buttons read the open model and change nothing in it:
+
+- **External Tools > pbt lint** prints the [folding report](#query-folding-pbt-lint) for every query in
+  the model: which step stops query folding, and why.
+- **External Tools > pbt lineage** prints [where each column comes from](#column-lineage-pbt-lineage) and
+  saves the same as JSON (what `pbt lineage --json` prints) next to the `.pbip`, as `Sales.lineage.json`
+  for `Sales.SemanticModel`. Pressing it again replaces that file. `--out` saves it elsewhere;
+  `--queries queries` traces the query files instead of the model's M, as `pbt build` would write them.
+
 - **Which file:** Desktop only tells an external tool the port of its local model, not the file. pbt asks
   Desktop through the Desktop Bridge (Options > Security > Desktop Bridge, on by default), then falls back
   to the command line Desktop was started with (a double-clicked `.pbip`), then asks you to drag the
   `.pbip` into the window. With several Desktop windows open and no way to tell, it lists them.
 - **Saved files only:** pbt reads the project on disk. If Desktop says there are unsaved changes, the
-  button asks before importing the saved version.
+  import, lint and lineage buttons ask before reading the saved version.
 - **Pressing it again** never loses work: a file is replaced only when it is still as pbt last wrote it
   (pbt keeps a hash of each file it writes in `queries/.pbt-imported.json`), or when it is what pbt last
   built into the model and only the model's query changed since. Edited files are left alone, with the
@@ -372,13 +382,16 @@ Bridge `file.reload/v1`), so the new queries show in Desktop without closing it.
 - `.pbix` files and reports connected to a published model have no Power Query in the project; the button
   says so. A model saved as `model.bim` needs Desktop's *Store semantic model using TMDL format* preview
   feature.
-- `pbt desktop install` writes `pbt.pbitool.json` and `pbt-build.pbitool.json` into
+- `pbt desktop install` writes `pbt.pbitool.json`, `pbt-build.pbitool.json`, `pbt-lint.pbitool.json` and
+  `pbt-lineage.pbitool.json` into
   `C:\Program Files (x86)\Common Files\Microsoft Shared\Power BI Desktop\External Tools`, pointing at the
   Python pbt is installed in (a virtual environment works). Without administrator rights it saves the files
-  in the current folder and prints the `copy` commands. `--button import` or `--button build` writes one;
-  `--dir` writes elsewhere; `--print` only prints one.
-- `pbt desktop run --project Sales.pbip` does what the import button does, from a terminal, and
-  `pbt desktop build --project Sales.pbip --no-reload` what the build button does, without the reload.
+  in the current folder and prints the `copy` commands. `--button` picks some: `import`, `build`, `lint`,
+  `lineage`, a comma list (`--button lint,lineage`), or `both` for import and build only. `--dir` writes
+  elsewhere; `--print` only prints one.
+- From a terminal, `pbt desktop run --project Sales.pbip` does what the import button does,
+  `pbt desktop build --project Sales.pbip --no-reload` what the build button does without the reload, and
+  `pbt desktop lint` / `pbt desktop lineage` with `--project` what those buttons do.
 
 ## Azure DevOps
 
@@ -408,7 +421,7 @@ src/pbt/
   tmdl.py          find/replace M in TMDL partitions and expressions, read column definitions
   lint.py          which steps stop query folding, and why
   lineage.py       where each output column comes from
-  desktop.py       the External Tools buttons: find the file open in Desktop, reload it, the .pbitool.json
+  desktop.py       the External Tools buttons: find the file open in Desktop, reload it, the .pbitool.json files
   project.py       import / build / check / lint / lineage
 ```
 
@@ -426,5 +439,3 @@ Use only synthetic examples in tests, fixtures and issues. Never commit real cli
 ## Roadmap
 
 The detailed, ordered list is in [BACKLOG.md](BACKLOG.md).
-
-- `pbt lint` and `pbt lineage` from the Desktop button
