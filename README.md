@@ -208,6 +208,38 @@ gold_orders      = gold_Schema{[Id = "orders", ItemKind = "Table"]}[Data],
 - The IDs can be parameters (`{[workspaceId = WorkspaceId]}`), or names (`workspaceName`, `lakehouseName`). pbt keeps whatever is there.
 - A query that reads from two lakehouses, or from `Files`, keeps its source steps as raw M.
 
+## Parameters
+
+A model parameter read inside a step, such as incremental refresh's `RangeStart` and `RangeEnd`, becomes a
+Databricks SQL named parameter marker, and `pbt build` turns it back into the parameter:
+
+```sql
+-- pbt:parameter :RangeStart TIMESTAMP = TIMESTAMP '2024-01-01 00:00:00'
+-- pbt:parameter :RangeEnd TIMESTAMP = TIMESTAMP '2025-01-01 00:00:00'
+WITH `Filtered Rows` AS (
+  SELECT * FROM dbo.Orders
+  WHERE OrderDate >= :RangeStart AND OrderDate < :RangeEnd
+)
+SELECT * FROM `Filtered Rows`
+```
+
+```text
+#"Filtered Rows" = Table.SelectRows(dbo_Orders, each [OrderDate] >= RangeStart and [OrderDate] < RangeEnd)
+```
+
+- The `pbt:parameter` lines say each parameter's type and its value in the model (from its `expressions.tmdl`
+  entry), so you know what to type when the Databricks SQL editor asks for it. They're for reading only: the
+  build doesn't need them. A name that isn't a plain word is quoted, as `` :`Sales Region` ``.
+- `pbt build` checks each `:name` against the model's parameters and refuses one the model doesn't have
+  (add it in Desktop with *Manage Parameters* first). It doesn't create or change parameters.
+- In PySpark the code reads them from a dict at the top, filled in with the model's values:
+  `F.col('OrderDate') >= F.lit(params['RangeStart'])`. A parameter pbt can't read a value for is `None`, with a
+  comment to set it.
+- `pbt convert` on a lone `.m` file can't see the model, so any name in an expression that isn't a step of the
+  query (or a library name like `Number.PI`) is taken for a parameter. Pass `--model` to check against the real ones.
+- Parameters where pbt needs a number written out (the count in *Keep top rows*, a `Text.Start` length in the
+  PySpark view) are still flagged. Positional markers (`?`) are refused.
+
 ## PySpark
 
 `pbt import --lang pyspark` writes each query as PySpark DataFrame code, one variable per Power Query step. Simple steps read back into M, so you can edit them and run `pbt build --queries pyspark/`:
@@ -255,8 +287,9 @@ result = keep_gold
 | Append queries (`Table.Combine`) | `UNION ALL` (`UNION` becomes append + remove duplicates) |
 | Unpivot (`Table.Unpivot`, `Table.UnpivotOtherColumns`) | `UNPIVOT (Value FOR Attribute IN (a, b))` |
 | Text, number and date functions; `??`; `List.Contains` | `UPPER`, `SUBSTRING`, `ROUND`/`BROUND`, `COALESCE`, `IN`, … |
+| Model parameters in expressions (`each [OrderDate] >= RangeStart`) | Named parameter markers (`:RangeStart`); see [Parameters](#parameters) |
 
-Things pbt **flags** (with the reason) include fill down/up, index columns and removing duplicates on selected columns that don't come straight after a sort, pivot, unpivot-other-columns on a table pbt can't see, "All Rows" groupings, custom functions, parameters inside expressions, web/API calls and window functions other than `ROW_NUMBER()`, `LAST_VALUE` and `FIRST_VALUE`.
+Things pbt **flags** (with the reason) include fill down/up, index columns and removing duplicates on selected columns that don't come straight after a sort, pivot, unpivot-other-columns on a table pbt can't see, "All Rows" groupings, custom functions, other queries or steps read inside an expression, web/API calls and window functions other than `ROW_NUMBER()`, `LAST_VALUE` and `FIRST_VALUE`.
 
 ### Semantics pbt handles for you
 

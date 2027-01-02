@@ -30,6 +30,7 @@ from .. import ir
 from ..columns import ColumnLookup, Columns, step_columns
 from ..emit.pyspark import step_name  # filtered_rows -> "Filtered Rows", as the PySpark view expects
 from ..emit.sql import ident
+from ..emit.sql import param as sql_param
 from ..emit.sql import literal as sql_literal
 from ..ir import Unsupported
 from ..sql.to_ir import sql_to_ir
@@ -157,6 +158,7 @@ class _Reader:
         self.bare_types: dict[str, str] = {}
         self.spark = {"spark"}
         self.window_classes = {"Window"}  # names that stand for pyspark.sql.Window
+        self.param_dicts: set[str] = set()  # params = {"StartDate": ...}: params["StartDate"] is that parameter
         self.windows: dict[str, _Window] = {}  # window variable -> its spec
         self.frames: dict[str, str] = {}  # DataFrame variable -> what the SQL calls it
         self.ctes: list[tuple[str, str]] = []  # (step name, SQL)
@@ -218,6 +220,10 @@ class _Reader:
     def assign(self, var: str, value: ast.expr) -> None:
         if any(isinstance(n, ast.Name) and n.id == "SparkSession" for n in ast.walk(value)):
             self.spark.add(var)  # spark = SparkSession.builder.getOrCreate()
+            return
+        if isinstance(value, ast.Dict) and value.keys and all(_is_str(k) for k in value.keys):
+            self.param_dicts.add(var)  # params = {"StartDate": ...}: the values only matter in Spark
+            self.frames.pop(var, None)
             return
         if self.is_window(value):
             self.windows[var] = self.window(value)  # w = Window.orderBy(...): used by .over(w) below
@@ -1004,6 +1010,11 @@ class _Expr:
             if any(isinstance(x, ast.Constant) and x.value is None for x in (node.left, node.comparators[0])):
                 raise Unsupported(f"{self.r.snippet(node)} is never true in Spark; use .isNull() or .isNotNull()")
             return f"({self._sql(node.left, 'literal')} {op} {self._sql(node.comparators[0], 'literal')})"
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) \
+                and node.value.id in self.r.param_dicts and node.value.id not in self.r.frames:
+            if not _is_str(node.slice):
+                raise Unsupported(f"{self.r.snippet(node)}: expected a parameter name in quotes")
+            return sql_param(node.slice.value)
         if self.is_column(node) and not isinstance(node, ast.Call):
             if isinstance(node, ast.Subscript):
                 key = node.slice

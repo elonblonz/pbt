@@ -105,7 +105,8 @@ def test_single_step_roundtrips(step):
     ('Table.Pivot(dbo_T, {"a"}, "K", "V")', "pivot"),
     ('Table.Group(dbo_T, {"K"}, {{"All", each _, type table}})', "nested table"),
     ('Table.Distinct(dbo_T, {"K"})', "row order"),
-    ('Table.SelectRows(dbo_T, each [A] > Threshold)', "parameters"),
+    # A bare name is a model parameter (test_parameters.py); another step is not.
+    ('Table.SelectRows(dbo_T, each [A] > Source)', "only parameters"),
     ('Table.AddColumn(dbo_T, "C", each Text.Proper([A]))', "Text.Proper"),
     ('Table.NestedJoin(dbo_T, {"K"}, Other, {"K"}, "Other", JoinKind.LeftOuter)', "expand it"),
     ('MyFunction(dbo_T)', "custom function"),

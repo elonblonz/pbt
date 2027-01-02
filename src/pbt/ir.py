@@ -32,6 +32,22 @@ class Lit(Expr):
 
 
 @dataclass(frozen=True)
+class Param(Expr):
+    """A model parameter (M ``StartDate``, Spark SQL ``:StartDate``, PySpark ``params["StartDate"]``)."""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class Parameter:
+    """What the model says about a parameter: its type and current value, when pbt can read them."""
+
+    name: str
+    type: str | None = None  # one of TYPES, or None for Any and types with no equivalent
+    value: "Lit | None" = None  # None when the value isn't a plain literal
+
+
+@dataclass(frozen=True)
 class BinOp(Expr):
     op: str  # = <> < > <= >= and or + - * / concat
     left: Expr
@@ -381,6 +397,21 @@ def row_order(q: "Query", step_name: str) -> list[tuple[str, bool]] | None:
     return None
 
 
+def params_in(x: object, found: list[str] | None = None) -> list[str]:
+    """The parameters an expression or step reads, in order of first use."""
+    found = [] if found is None else found
+    if isinstance(x, Param):
+        if x.name not in found:
+            found.append(x.name)
+    elif isinstance(x, (Expr, Op)):
+        for v in vars(x).values():
+            params_in(v, found)
+    elif isinstance(x, (list, tuple)):
+        for v in x:
+            params_in(v, found)
+    return found
+
+
 @dataclass
 class Step:
     name: str
@@ -424,6 +455,8 @@ class Query:
     # Names the raw tail uses that aren't plan steps, or that the SQL wouldn't keep:
     # step name -> what it stands for (see "Step references" below).
     tail_names: dict[str, str] = field(default_factory=dict)
+    # The model parameters the plan's expressions read, by name, with what pbt knows of each.
+    parameters: dict[str, Parameter] = field(default_factory=dict)
 
     def step(self, name: str) -> Step:
         for s in self.steps:
@@ -433,6 +466,13 @@ class Query:
 
     def has_step(self, name: str) -> bool:
         return any(s.name == name for s in self.steps)
+
+    def used_parameters(self) -> list[Parameter]:
+        """The parameters the plan's steps read, with what pbt knows of each, in order of first use."""
+        found: list[str] = []
+        for s in self.steps:
+            params_in(s.op, found)
+        return [self.parameters.get(n) or Parameter(n) for n in found]
 
     @property
     def status(self) -> str:

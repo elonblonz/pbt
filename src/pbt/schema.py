@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import ir
 from .columns import query_columns
-from .m.to_ir import m_to_ir
+from .m.to_ir import m_to_ir, read_parameter
 from .sql.to_ir import sql_to_ir
 from .tmdl import ColumnDef, find_definition, model_blocks, query_name, read_blocks, read_columns, safe_filename
 
@@ -69,7 +69,8 @@ def read_schema(model: Path) -> dict[str, TableSchema]:
 class ModelColumns:
     """Looks up the columns a query in the model returns, by query name.
 
-    Call it with a name; it returns None for a query it can't work out. The
+    Call it with a name; it returns None for a query it can't work out. ``parameters``
+    holds the model's parameters, with their types and values. The
     query's own steps come first (from its .sql file in ``queries`` when there
     is one, otherwise from its M), so an edit counts before the next refresh.
     The TMDL columns fill in what the steps don't show, such as ``SELECT *``
@@ -79,6 +80,9 @@ class ModelColumns:
     def __init__(self, model: Path, queries: Path | None = None):
         blocks = model_blocks(model)
         self.m = {query_name(b, blocks): b.text for b in blocks}
+        # The model's parameters, which expressions may read (RangeStart, StartDate...).
+        self.parameters: dict[str, ir.Parameter] = {
+            n: read_parameter(n, b.text) for b in blocks if b.is_parameter for n in [query_name(b, blocks)]}
         self.schema = read_schema(model)
         # A .sql file counts before a .py file of the same name, as in pbt build (which refuses to build both).
         self.sql = {p.stem: p for p in sorted(queries.glob("*.py"))} if queries else {}

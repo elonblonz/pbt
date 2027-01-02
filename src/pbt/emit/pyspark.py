@@ -8,6 +8,7 @@ the simple steps back.
 
 from __future__ import annotations
 
+import datetime as dt
 import keyword
 import re
 
@@ -37,6 +38,39 @@ def var(name: str, taken: dict[str, str]) -> str:
     return candidate
 
 
+# The dict the code reads model parameters from: params['StartDate'].
+PARAMS = "params"
+
+
+def param(name: str) -> str:
+    return f"F.lit({PARAMS}[{name!r}])"
+
+
+def python_value(v: ir.Lit) -> str:
+    """A parameter's value as Python writes it."""
+    if v.kind == "date":
+        return repr(dt.date.fromisoformat(str(v.value)))
+    if v.kind == "datetime":
+        return repr(dt.datetime.fromisoformat(str(v.value)))
+    return repr(v.value)
+
+
+def params_block(q: ir.Query) -> list[str]:
+    """``params = {...}`` with each parameter the code reads, at the model's value when pbt knows it."""
+    used = q.used_parameters()
+    if not used:
+        return []
+    out = ["# Power BI parameters: pbt build writes params['X'] back as the model's parameter X.",
+           f"{PARAMS} = {{"]
+    for p in used:
+        note = [SPARK_TYPES[p.type]] if p.type else []
+        if p.value is None:
+            note.append("set this to the parameter's value in the model")
+        value = python_value(p.value) if p.value is not None else "None"
+        out.append(f"    {p.name!r}: {value}," + (f"  # {': '.join(note)}" if note else ""))
+    return out + ["}", ""]
+
+
 def lit(v: ir.Lit) -> str:
     if v.kind == "null":
         return "F.lit(None)"
@@ -62,6 +96,8 @@ def col(e: ir.Expr, parent: int = 0) -> str:
     """A Column expression."""
     if isinstance(e, ir.Col):
         return f"F.col({e.name!r})"
+    if isinstance(e, ir.Param):
+        return param(e.name)
     if isinstance(e, ir.Lit):
         return lit(e)
     if isinstance(e, ir.BinOp):
@@ -236,6 +272,11 @@ def emit(q: ir.Query) -> str:
         out.append("")
     if any(isinstance(s.op, (ir.AddIndex, ir.FillDown, ir.DistinctBy)) for s in q.steps):
         out[out.index("from pyspark.sql import functions as F")] = "from pyspark.sql import Window, functions as F"
+    block = params_block(q)
+    if any("datetime." in line for line in block):
+        out.insert(next(i for i, line in enumerate(out) if line.startswith("from pyspark.sql import")),
+                   "import datetime")
+    out += block
     if any(isinstance(s.op, ir.ReorderColumns) for s in q.steps):
         out += REORDER_HELPER
     for step in q.steps:

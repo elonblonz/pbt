@@ -1192,6 +1192,23 @@ class _Compiler:
                 return ir.Aggregate(name, func, self.agg_column(node.this, scope, pre_adds))
         raise Unsupported(f"aggregate {node.sql(dialect='databricks')} is not supported yet")
 
+    def parameter(self, node: exp.Placeholder) -> ir.Param:
+        """``:StartDate``: the model parameter of that name. With the model at hand, it must be one of its own."""
+        name = node.name if isinstance(node.this, str) else None
+        if not name:
+            raise Unsupported(f"{node.sql(dialect='databricks')}: only named parameters (:StartDate) become "
+                              "Power Query parameters")
+        known = getattr(self.lookup, "parameters", None)
+        if known is not None:
+            if name not in known:
+                have = ", ".join(sorted(known)) or "none"
+                raise Unsupported(f":{name} isn't a parameter of the model (its parameters: {have}); "
+                                  "add it in Power BI Desktop (Manage Parameters) first")
+            self.q.parameters[name] = known[name]
+        else:
+            self.q.parameters.setdefault(name, ir.Parameter(name))
+        return ir.Param(name)
+
     def agg_column(self, node: exp.Expression, scope: "_Scope", pre_adds) -> str:
         if isinstance(node, exp.Column):
             return scope.name(node)
@@ -1224,6 +1241,8 @@ class _Compiler:
                 return ir.Lit(node.this, "text")
             text = node.this
             return ir.Lit(float(text) if any(c in text for c in ".eE") else int(text), "number")
+        if isinstance(node, exp.Placeholder):
+            return self.parameter(node)
         if isinstance(node, exp.Boolean):
             return ir.Lit(bool(node.this), "bool")
         if isinstance(node, exp.Null):

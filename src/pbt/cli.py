@@ -40,7 +40,8 @@ def convert(
     name: str = typer.Option(None, "--name", help="Query name (default: the file name)."),
     model: Path = typer.Option(None, "--model", help="A *.SemanticModel folder to look up other queries' columns in "
                                                      "(for SELECT * across a join, or "
-                                                     "unpivoting the other columns of another query)."),
+                                                     "unpivoting the other columns of another query), "
+                                                     "and its parameters' types and values."),
 ) -> None:
     """Convert one query file and print the result."""
     text = file.read_text(encoding="utf-8")

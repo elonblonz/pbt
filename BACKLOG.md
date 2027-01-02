@@ -390,9 +390,25 @@ the top unchecked item and follows your notes.
 Lewis: these are suggestions, not from your roadmap. Delete, reorder or add notes; the nightly session takes
 the top unchecked item as before.
 
-- [ ] **Parameters inside expressions.** `[OrderDate] >= StartDate` where `StartDate` is a model parameter is
-      flagged today. Map to a Spark SQL named parameter (`:StartDate`, as Databricks SQL writes them) and
-      back, keeping the parameter's type from its TMDL `expression`; PySpark view reads it from a dict.
+- [ ] **Bug: a Transform's declared type is dropped.** `Table.TransformColumns(t, {{"Amount", each _ * 1.2,
+      type number}})` imports as `Amount * 1.2 AS Amount` with no CAST, and `pbt build` writes it back without
+      `type number`, so the column turns untyped in the model. (`Text.Upper, type text` survives only because
+      pbt adds `type text` back for text functions.) Keep the type on `ReplaceColumns` items: `CAST(… AS DOUBLE)`
+      in SQL, `.cast('double')` in PySpark, and the type back in M. Found on 3 Jan; put first as it changes
+      what a plain import-then-build writes.
+- [x] **Parameters inside expressions.** `each [OrderDate] >= RangeStart and [OrderDate] < RangeEnd` (incremental
+      refresh's filter, or any parameter in a filter, custom column or transform) becomes `:RangeStart` in SQL and
+      `F.lit(params['RangeStart'])` in PySpark, and builds back to the same M. `pbt import` writes a
+      `-- pbt:parameter :RangeStart TIMESTAMP = TIMESTAMP '2024-01-01 00:00:00'` line per parameter (type and value
+      from `expressions.tmdl`); the PySpark view starts with a `params = {...}` dict at the model's values.
+      `pbt build` refuses a `:name` the model has no parameter for. Without a model (`pbt convert` on a lone `.m`),
+      any bare name that isn't a step is taken for a parameter; with one, only its parameters are.
+      *Changed test:* `test_roundtrip.py::test_flags_explain_why` checked that `each [A] > Threshold` was flagged;
+      that is now the feature, so the case reads `each [A] > Source` (a step, still flagged, "only parameters").
+      *To check (Lewis):* names that aren't plain words are written `` :`Sales Region` ``. Databricks documents a
+      parameter name as an unqualified identifier, which should allow backticks; worth one try in the SQL editor.
+      *Not yet:* a parameter where pbt needs a written-out number (Keep top rows count, `Text.Start` length in the
+      PySpark view) is still flagged.
 - [ ] **Pivot** (`Table.Pivot`) ⇄ Spark `PIVOT (agg(Value) FOR Attribute IN (…))`, with the value list
       from the M step. Flagged today; common in finance models.
 - [ ] **`pbt lint --queries`** (and on the lint button): lint the edited query files as `pbt build` would

@@ -886,7 +886,7 @@ class _Converter:
         if isinstance(node, m.Ident):
             if value is not None and node.name == value[0]:
                 return ir.Col(value[1])
-            raise Unsupported(f"refers to '{node.name}' inside an expression (parameters and other steps aren't supported yet)")
+            return self.parameter(node.name)
         if isinstance(node, m.Unary):
             inner = self.expr(node.operand, ctx)
             if node.op == "not":
@@ -903,6 +903,27 @@ class _Converter:
         if isinstance(node, m.Invoke):
             return self.call(node, ctx)
         raise Unsupported(f"{node.raw} is not supported in expressions yet")
+
+    def parameter(self, name: str) -> ir.Param:
+        """A name an expression reads that isn't the row or value: a model parameter, or nothing pbt converts.
+
+        With the model at hand (``pbt import``, ``pbt build``) only its parameters count. On its own (a
+        single .m file) pbt can't tell, so any name that isn't a step of this query, or a library name
+        such as ``Number.PI``, is taken for one: Power Query would refuse the query otherwise.
+        """
+        if name in self.bindings:
+            raise Unsupported(f"refers to step '{name}' inside an expression; only parameters are supported there")
+        known = getattr(self.lookup, "parameters", None)
+        if known is not None:
+            if name not in known:
+                raise Unsupported(f"refers to '{name}' inside an expression, which isn't a parameter of the model "
+                                  "(other queries aren't supported there)")
+            self.q.parameters[name] = known[name]
+        elif "." in name:
+            raise Unsupported(f"{name} is not supported in expressions yet")
+        else:
+            self.q.parameters.setdefault(name, ir.Parameter(name))
+        return ir.Param(name)
 
     def binop(self, node: m.BinOp, ctx: dict) -> ir.Expr:
         op = node.op
@@ -990,3 +1011,34 @@ def m_to_ir(src: str, name: str = "Query", lookup: ColumnLookup | None = None) -
         q.tail = ir.RawTail(after="", bindings=[], body=src.strip())
         return q
     return _Converter(name, lookup).convert(tree)
+
+
+# A parameter's Type in its `meta` record -> pbt's canonical type. Others (Any, Time, Duration...) have none.
+PARAMETER_TYPES = {"Text": "text", "Number": "number", "Decimal": "decimal", "Currency": "decimal",
+                   "Date": "date", "DateTime": "datetime", "Logical": "bool"}
+
+
+def read_parameter(name: str, text: str) -> ir.Parameter:
+    """What a parameter's M (``#date(2024, 1, 1) meta [IsParameterQuery=true, Type="Date", ...]``) says.
+
+    The type comes from ``Type`` in the meta record, the value from the literal before it;
+    either is None when pbt can't read it.
+    """
+    try:
+        tree = parse(text)
+    except MParseError:
+        return ir.Parameter(name)
+    value_node, type_name = tree, None
+    if isinstance(tree, m.BinOp) and tree.op == "meta":
+        value_node = tree.left
+        if isinstance(tree.right, m.RecordExpr):
+            for key, v in tree.right.fields:
+                if key == "Type" and isinstance(v, m.Literal) and v.kind == "text":
+                    type_name = v.value
+    try:
+        value = _Converter(name).expr(value_node, {})
+    except Unsupported:
+        value = None
+    if not isinstance(value, ir.Lit):
+        value = None
+    return ir.Parameter(name, PARAMETER_TYPES.get(type_name or ""), value)

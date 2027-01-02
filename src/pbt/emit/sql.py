@@ -63,9 +63,26 @@ PRECEDENCE = {"or": 1, "and": 2, "=": 4, "<>": 4, "<": 4, ">": 4, "<=": 4, ">=":
 SQL_OPS = {"concat": "||", "and": "AND", "or": "OR", "=": "=", "<>": "<>"}
 
 
+def param(name: str) -> str:
+    """A named parameter marker, as Databricks SQL writes them: ``:StartDate``, ``:`Start Date```."""
+    return ":" + ident(name)
+
+
+def parameter_line(p: ir.Parameter) -> str:
+    """The ``pbt:parameter`` comment for a parameter: its marker, then its type and the model's value."""
+    text = f"-- pbt:parameter {param(p.name)}"
+    if p.type:
+        text += f" {SQL_TYPES[p.type]}"
+    if p.value is not None:
+        text += f" = {literal(p.value)}"
+    return text
+
+
 def expr(e: ir.Expr, parent: int = 0) -> str:
     if isinstance(e, ir.Col):
         return ident(e.name)
+    if isinstance(e, ir.Param):
+        return param(e.name)
     if isinstance(e, ir.Lit):
         return literal(e)
     if isinstance(e, ir.BinOp):
@@ -273,6 +290,8 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
         if isinstance(s.op, ir.Unpivot) and s.op.keep is not None:
             keep = ", ".join(m_text(c) for c in s.op.keep)
             out.append(f"-- pbt:unpivot-others {s.name} keep {{{keep}}}")
+    for p in q.used_parameters():
+        out.append(parameter_line(p))
     for name, ref in (q.tail_names.items() if q.tail else ()):
         out.append(f"-- pbt:step {m_ident(name)} = {ref}")
     for f in q.flags:
@@ -313,10 +332,23 @@ def emit(q: ir.Query, pretty: bool = True) -> str:
     return "\n".join(out) + "\n"
 
 
+_QUOTED_PARAM = re.compile(r":`(?:[^`]|``)*`")
+
+
 def _pretty(sql: str) -> str:
+    # sqlglot drops the backticks of a parameter marker such as :`Start Date`; stand in a plain name for each.
+    quoted: dict[str, str] = {}
+
+    def stand_in(mt: re.Match) -> str:
+        key = f"__pbt_param{len(quoted) + 1}"
+        quoted[key] = mt.group(0)
+        return ":" + key
+
     try:
         import sqlglot
 
-        return sqlglot.transpile(sql, read="databricks", write="databricks", pretty=True)[0]
+        pretty = sqlglot.transpile(_QUOTED_PARAM.sub(stand_in, sql), read="databricks", write="databricks",
+                                   pretty=True)[0]
     except Exception:
         return sql
+    return re.sub(r":(__pbt_param\d+)\b", lambda mt: quoted[mt.group(1)], pretty)

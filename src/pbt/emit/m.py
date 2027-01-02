@@ -101,6 +101,8 @@ class ExprWriter:
                     raise ir.Unsupported(f"a column transformation of '{self.value_column}' can't read '{e.name}'")
                 return "_"
             return m_field(e.name)
+        if isinstance(e, ir.Param):
+            return m_ident(e.name)
         if isinstance(e, ir.Lit):
             return literal(e)
         if isinstance(e, ir.BinOp):
