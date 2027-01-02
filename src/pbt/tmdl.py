@@ -3,6 +3,8 @@
 Handles M partitions (``partition X = m`` / ``source =``) in table files and
 shared queries in ``expressions.tmdl``, in both the indented and the ```fenced```
 multi-line forms. Only the M text is touched; every other line is left as is.
+
+Also reads (never writes) each table's ``column`` definitions.
 """
 
 from __future__ import annotations
@@ -16,6 +18,9 @@ _PARTITION = re.compile(r"^(?P<indent>\s*)partition\s+(?P<name>.+?)\s*=\s*m\s*$"
 _SOURCE = re.compile(r"^(?P<indent>\s*)source\s*=\s*(?P<rest>.*)$")
 _EXPRESSION = re.compile(r"^(?P<indent>\s*)expression\s+(?P<name>.+?)\s*=\s*(?P<rest>.*)$")
 _PROPERTY_END = re.compile(r"^\s*\S")
+_COLUMN = re.compile(r"^\s+column\s+(?P<name>'(?:[^']|'')*'|[^\s=]+)\s*(?P<dax>=.*)?$")
+_PROPERTY = re.compile(r"^\s+(?P<key>\w+)\s*:\s*(?P<value>.*?)\s*$")
+_DATE_ONLY = re.compile(r"^\s+annotation\s+UnderlyingDateTimeDataType\s*=\s*Date\s*$")
 
 
 def unquote(name: str) -> str:
@@ -107,6 +112,61 @@ def read_blocks(path: Path) -> list[MBlock]:
     return blocks
 
 
+@dataclass
+class ColumnDef:
+    """One ``column`` of a table, as the TMDL file declares it."""
+
+    name: str  # the name in the model
+    data_type: str | None = None  # string | int64 | double | decimal | dateTime | boolean | ...
+    source_column: str | None = None  # the query's name for it; None for calculated columns
+    date_only: bool = False  # a dateTime column that Power Query loaded as a date
+
+
+def _unquote_value(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return value[1:-1].replace('""', '"')
+    return value
+
+
+def read_columns(path: Path) -> tuple[str | None, list[ColumnDef]]:
+    """The table a TMDL file defines and its columns, in file order."""
+    table = None
+    columns: list[ColumnDef] = []
+    child_indent = None  # indentation of the table's direct children
+    current: ColumnDef | None = None
+    fenced = False
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if line.rstrip().endswith("```"):  # opens or closes a fenced expression
+            fenced = not fenced
+            continue
+        if fenced or not line.strip():
+            continue
+        mt = _TABLE.match(line)
+        if mt:
+            table, child_indent, current = unquote(mt.group("name")), None, None
+            continue
+        if table is None:
+            continue
+        indent = _indent_of(line)
+        if child_indent is None:
+            child_indent = indent
+        if indent <= child_indent:
+            mc = _COLUMN.match(line)
+            current = ColumnDef(unquote(mc.group("name"))) if mc else None
+            if mc and not mc.group("dax"):  # `column X = <DAX>` is calculated in the model
+                columns.append(current)
+        elif current is not None:
+            mp = _PROPERTY.match(line)
+            key = mp.group("key").lower() if mp else None  # TMDL keywords aren't case-sensitive
+            if key == "datatype":
+                current.data_type = mp.group("value")
+            elif key == "sourcecolumn":
+                current.source_column = _unquote_value(mp.group("value"))
+            elif _DATE_ONLY.match(line):
+                current.date_only = True
+    return table, columns
+
+
 def write_block(block: MBlock, new_text: str) -> None:
     """Replace one block's M in its file (re-reading the file first)."""
     path = block.path
@@ -160,3 +220,8 @@ def query_name(block: MBlock, all_blocks: list[MBlock]) -> str:
         return block.name
     same_table = [b for b in all_blocks if b.kind == "partition" and b.table == block.table]
     return block.table if len(same_table) == 1 else f"{block.table}.{block.name}"
+
+
+def safe_filename(name: str) -> str:
+    """The name of a query's file in queries/, without its extension."""
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip() or "query"

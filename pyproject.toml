@@ -9,7 +9,7 @@ description = "Edit Power Query as Spark SQL or PySpark, and compile it back to 
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "sqlglot>=25",
+    "sqlglot>=26.33",
     "typer>=0.12",
 ]
 
